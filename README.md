@@ -1,0 +1,193 @@
+# Plotkit
+
+History charts for Home Assistant dashboards, drawn with
+[Apache ECharts](https://echarts.apache.org/). Plotkit reads
+[apexcharts-card](https://github.com/RomRider/apexcharts-card) configurations:
+change `type: custom:apexcharts-card` to `type: custom:plotkit-card` and the
+chart draws.
+
+![Four Plotkit charts: battery charge and power with two axes, a stacked area of charge by source, daily miles as columns, and savings lines](docs/screenshot.png)
+
+<!-- ha-marketplace:exclude-start -->
+[![Open in the Home Assistant Marketplace](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=richy759&repository=plotkit&category=plugin)
+<!-- ha-marketplace:exclude-end -->
+
+## Why
+
+apexcharts-card was archived on 4 December 2026, after ApexCharts.js moved to
+a licence that needs a paid OEM licence to ship it inside a tool like that.
+Existing cards keep working, but get no more fixes. Plotkit draws the same
+configurations with Apache ECharts (Apache-2.0), the library Home Assistant's
+own charts use.
+
+It is not a clone. Where apexcharts-card does something odd, Plotkit does
+the simple thing instead; see [Differences](#differences-from-apexcharts-card).
+
+## Install
+
+### Home Assistant Marketplace (2026.11 and later)
+
+1. **Settings > Marketplace > Add from link**.
+2. Enter `richy759/plotkit`. If asked for the type, pick **Dashboard**.
+3. Open Plotkit and install it. The Marketplace adds the dashboard resource.
+4. Reload the browser.
+
+Adding a repository from a link needs the Marketplace's GitHub connection.
+
+### HACS (before 2026.11)
+
+**HACS > ⋮ > Custom repositories**, add `https://github.com/richy759/plotkit`
+with the category **Dashboard**, then download Plotkit and reload the browser.
+
+### Manual
+
+1. Copy everything in `dist/` to `config/www/plotkit/` (the card loads
+   `echarts.esm.min.js` from the same folder).
+2. **Settings > Dashboards > ⋮ > Resources > Add resource**:
+   `/local/plotkit/plotkit.js`, type **JavaScript module**.
+3. Reload the browser.
+
+## Moving a chart from apexcharts-card
+
+```yaml
+type: custom:plotkit-card        # was custom:apexcharts-card
+header:
+  show: true
+  title: Today
+  show_states: true
+graph_span: 24h
+span:
+  start: day
+series:
+  - entity: sensor.battery_level
+    group_by:
+      duration: 5min
+      func: last
+```
+
+The two cards can run side by side: put a copy next to the original and
+compare. Options Plotkit does not draw are listed at the foot of the card
+("not drawn: ..."), so nothing is lost silently. `show_ignored: false` hides
+that line.
+
+## Configuration
+
+Everything below works as it does in apexcharts-card unless a note says
+otherwise.
+
+### Card
+
+| Option | Notes |
+|---|---|
+| `header.show`, `header.title`, `header.show_states`, `header.colorize_states` | The header shows each series' last plotted value. |
+| `graph_span` | Durations like `24h`, `30d`, `1month`, `1y`. Units: `ms`, `s`, `min`/`m`, `h`, `d`, `w`, `month`/`mo`, `y`. |
+| `span.start`, `span.end`, `span.offset` | `minute`, `hour`, `day`, `week` (Monday), `month`, `year`. |
+| `update_interval` | How often history is fetched again. Default `5min`; state changes are added live in between. |
+| `stacked` | Stacks series that share a y axis. |
+| `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. |
+| `all_series_config` | Defaults for every series. |
+| `show_ignored` | Plotkit only. `false` hides the "not drawn" line. |
+
+### Series
+
+| Option | Notes |
+|---|---|
+| `entity`, `name`, `unit`, `float_precision`, `color`, `opacity`, `stroke_width` | `name` falls back to the entity's friendly name. |
+| `type` | `line`, `area` or `column`. |
+| `curve` | `smooth`, `straight`, `stepline` (`monotoneCubic` draws as `smooth`). |
+| `group_by.duration`, `group_by.func`, `group_by.fill` | `func`: `avg`, `min`, `max`, `first`, `last`, `sum`, `delta`, `median`, or `raw` (the default: not grouped). `fill`: `last`, `zero`, `null`. |
+| `statistics.type`, `statistics.period`, `statistics.align` | Long-term statistics. `align` defaults to `middle`. |
+| `transform` | JavaScript body with `x` (the state as Home Assistant has it, so `'on'` is a string), `hass` and `entity`. Return a number, or `null` for a gap. |
+| `yaxis_id` | Which `yaxis` entry the series uses. |
+| `show.in_header` | `true`, `false` or `raw` (the live state rather than the last plotted value). |
+| `show.in_chart` | `false` shows the series in the header only. |
+| `show.legend_value`, `show.extremas`, `show.header_color_threshold` | |
+| `color_threshold[]` | `value` and `color`. No `experimental` flag needed. |
+| `ignore_brief` | Plotkit only, see below. |
+
+### apex_config
+
+Only these parts of `apex_config` are read:
+
+- `chart.height`, `chart.type` (default series type)
+- `colors`
+- `legend.show`
+- `stroke.width`, `stroke.curve`
+- `plotOptions.bar.columnWidth`, `plotOptions.bar.borderRadius`
+- `xaxis.labels.format`, `xaxis.labels.show`, `xaxis.labels.datetimeFormatter.day`
+- `tooltip.x.format`
+- `annotations.yaxis[]`: `y`, `borderColor`, `strokeDashArray`, `label.text`, `label.style`
+- `yaxis` (an object for every axis, or a list by position): `min`, `max`,
+  `decimalsInFloat`, `opposite`, `title.text`
+
+Accepted but with no effect: `fill_raw`, `apex_config.dataLabels`,
+`apex_config.chart.toolbar`, `apex_config.stroke.show`,
+`apex_config.xaxis.type`, `apex_config.yaxis.forceNiceScale`.
+
+Not drawn (listed at the foot of the card): gradient fills
+(`apex_config.fill`), formatter functions (`EVAL:` in tooltips and axis
+labels), axis title styles, and anything else not named above.
+
+### `ignore_brief`
+
+```yaml
+series:
+  - entity: sensor.daily_savings
+    ignore_brief: 15s
+```
+
+Drops states that lasted less than the given time, so a glitch is not drawn:
+a template sensor showing nonsense for a second while Home Assistant
+restarts, or a total that blips while the sensors it adds up update one after
+the other. The latest state is always kept.
+
+Use it only on sensors that change slowly. On a sensor that really updates
+every few seconds (power, energy counters), most of its readings last less
+than 15 seconds and would be dropped.
+
+## Differences from apexcharts-card
+
+- **Lines stop at now.** apexcharts-card draws a flat line to the end of the
+  span; Plotkit stops at the latest data.
+- **No spike at the start of a daily or monthly chart.** A total that resets
+  at midnight usually writes the old figure again a few milliseconds after
+  midnight. Plotkit takes anything in the first 2 seconds of the window as
+  the starting state.
+- **The options you write are drawn.** apexcharts-card 2.2 ignores
+  `stacked: true` on area charts, needs an experimental flag for
+  `color_threshold`, ignores `apex_config.colors`, and ignores
+  `apex_config.yaxis` when the card has a `yaxis` list. Plotkit uses them, so
+  a chart can look different after the switch; that is what its YAML asked
+  for.
+- **Daily statistics bars sit on their own day.** apexcharts-card 2.2 draws
+  them a day late.
+- **Axis ticks are round numbers**, and a second axis lines up with the first
+  axis's gridlines.
+- Stacked series hold their last value between their own updates, so two
+  sensors that update at different moments stack smoothly.
+- No zoom toolbar, no visual editor yet.
+
+## Development
+
+<!-- ha-marketplace:exclude-start -->
+The card is one file, `dist/plotkit.js`, with no build step. Its pure
+helpers are tested with Node's test runner:
+
+```sh
+node --test
+```
+
+`dist/echarts.esm.min.js` is Apache ECharts 6.1.0, unmodified (the ESM build
+from npm).
+
+**Releasing:** bump `VERSION` in `dist/plotkit.js` and `package.json`, then
+publish a GitHub release tagged `vX.Y.Z`. Do not attach `plotkit.js` to the
+release as an asset: the Marketplace would install that one file and not the
+ECharts file beside it in `dist/`.
+<!-- ha-marketplace:exclude-end -->
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Apache ECharts is licensed under the Apache
+License 2.0; see [dist/LICENSE-echarts](dist/LICENSE-echarts) and
+[dist/NOTICE-echarts](dist/NOTICE-echarts).

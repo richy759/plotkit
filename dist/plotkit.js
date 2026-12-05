@@ -1,0 +1,862 @@
+/*
+ * Plotkit: history charts for Home Assistant dashboards, drawn with Apache
+ * ECharts. https://github.com/richy759/plotkit
+ *
+ * Takes an apexcharts-card configuration unchanged: change the type to
+ * custom:plotkit-card. It reads the subset of options listed in HANDLED
+ * below. Any other key is listed at the foot of the card as "not drawn", so
+ * the gaps show at a glance (show_ignored: false hides the list).
+ *
+ * Data comes from the frontend's own websocket: history/history_during_period
+ * for plain series, recorder/statistics_during_period for `statistics:`. It
+ * refetches every update_interval (default 5 min), and between refetches adds
+ * each state change and regroups, so the chart and header follow live.
+ *
+ * Deliberate differences from apexcharts-card (see the README):
+ *  - group_by buckets stop at now: no flat line into the future.
+ *  - Values written in the first seconds of the window (a daily or monthly
+ *    total resetting at midnight) are the state the chart starts from.
+ *  - Options apexcharts-card ignores are drawn as written: stacked,
+ *    color_threshold, apex_config.colors, apex_config.yaxis beside yaxis.
+ *  - One option of its own, `ignore_brief`, drops short-lived glitches.
+ *
+ * Apache ECharts (Apache-2.0) is vendored beside this file as
+ * echarts.esm.min.js, with its LICENSE and NOTICE.
+ */
+
+const VERSION = "0.1.0";
+
+// ---------------------------------------------------------------- helpers
+// Pure functions, no DOM: covered by test/helpers.test.js.
+
+const UNIT_MS = {
+  ms: 1, s: 1e3, sec: 1e3, second: 1e3, seconds: 1e3,
+  m: 60e3, min: 60e3, minute: 60e3, minutes: 60e3,
+  h: 3600e3, hour: 3600e3, hours: 3600e3,
+  d: 86400e3, day: 86400e3, days: 86400e3,
+  w: 604800e3, week: 604800e3, weeks: 604800e3,
+  mo: 2629800e3, month: 2629800e3, months: 2629800e3,      // a twelfth of a year
+  y: 31557600e3, year: 31557600e3, years: 31557600e3,      // 365.25 days
+};
+
+function parseDuration(text) {
+  if (text === undefined || text === null || text === "") return null;
+  const m = String(text).trim().match(/^([+-]?\d+(?:\.\d+)?)\s*([a-z]+)$/i);
+  if (!m || !(m[2].toLowerCase() in UNIT_MS)) throw new Error(`bad duration: ${text}`);
+  return parseFloat(m[1]) * UNIT_MS[m[2].toLowerCase()];
+}
+
+function startOf(ms, unit) {
+  const d = new Date(ms);
+  switch (unit) {
+    case "minute": d.setSeconds(0, 0); break;
+    case "hour": d.setMinutes(0, 0, 0); break;
+    case "day": d.setHours(0, 0, 0, 0); break;
+    case "week": d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); break;
+    case "month": d.setHours(0, 0, 0, 0); d.setDate(1); break;
+    case "year": d.setHours(0, 0, 0, 0); d.setMonth(0, 1); break;
+    default: throw new Error(`bad span unit: ${unit}`);
+  }
+  return d.getTime();
+}
+
+function addUnit(ms, unit) {
+  const d = new Date(ms);
+  switch (unit) {
+    case "minute": return ms + 60e3;
+    case "hour": return ms + 3600e3;
+    case "day": d.setDate(d.getDate() + 1); break;
+    case "week": d.setDate(d.getDate() + 7); break;
+    case "month": d.setMonth(d.getMonth() + 1); break;
+    case "year": d.setFullYear(d.getFullYear() + 1); break;
+    default: throw new Error(`bad span unit: ${unit}`);
+  }
+  return d.getTime();
+}
+
+// apexcharts-card's window: span.start pins the start to the start of the
+// unit; span.end pins the end to the end of it; otherwise it ends now.
+function chartWindow(config, now) {
+  const span = parseDuration(config.graph_span || "24h");
+  const sp = config.span || {};
+  const offset = parseDuration(sp.offset) || 0;
+  let start, end;
+  if (sp.start) {
+    start = startOf(now, sp.start) + offset;
+    end = start + span;
+  } else if (sp.end) {
+    end = addUnit(startOf(now, sp.end), sp.end) + offset;
+    start = end - span;
+  } else {
+    end = now + offset;
+    start = end - span;
+  }
+  return { start, end };
+}
+
+const AGG = {
+  avg: (v) => v.reduce((a, b) => a + b, 0) / v.length,
+  min: (v) => Math.min(...v),
+  max: (v) => Math.max(...v),
+  first: (v) => v[0],
+  last: (v) => v[v.length - 1],
+  sum: (v) => v.reduce((a, b) => a + b, 0),
+  delta: (v) => v[v.length - 1] - v[0],
+  median: (v) => {
+    const s = [...v].sort((a, b) => a - b), k = s.length >> 1;
+    return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2;
+  },
+};
+
+// A sensor that resets at a boundary (a daily or monthly total at midnight)
+// often writes the old period's figure again a few milliseconds after the
+// boundary, before the reset lands. Anything this close after the window
+// start counts as the state the window starts from, so it is not drawn as a
+// spike at the start of the chart.
+const START_SETTLE_MS = 2000;
+
+// points: [[ms, number|null]] sorted by time. Buckets start at `start`
+// (as apexcharts-card does: the span start sets the grid) and each plots one
+// value at the bucket start. An empty bucket holds the last state seen
+// (fill: last), stops at `now`, and a null (unavailable) leaves a gap.
+function groupBy(points, start, end, now, durationMs, func, fill) {
+  const agg = AGG[func];
+  if (!agg) throw new Error(`unsupported group_by func: ${func}`);
+  if (!(durationMs > 0)) throw new Error("group_by.duration must be more than 0");
+  const out = [];
+  let i = 0, held = null;
+  // The state at (or just after, see START_SETTLE_MS) the window start is
+  // only carried forward: it belongs to the time before the window (last
+  // month's total, on a month chart), so it must not be averaged or maxed
+  // into the first bucket.
+  while (i < points.length && points[i][0] <= start + START_SETTLE_MS) held = points[i++][1];
+  for (let t = start; t < end && t <= now; t += durationMs) {
+    const vals = [];
+    let sawNull = false;
+    while (i < points.length && points[i][0] < t + durationMs) {
+      const v = points[i++][1];
+      if (v === null) sawNull = true; else vals.push(v);
+      held = v;
+    }
+    if (vals.length) out.push([t, agg(vals)]);
+    else if (sawNull || fill === "null") out.push([t, null]);
+    else if (fill === "zero") out.push([t, 0]);
+    else if (held !== null) out.push([t, held]);
+  }
+  return out;
+}
+
+// The same rule for a series drawn without group_by: everything up to
+// START_SETTLE_MS after the start becomes one point at the start, holding
+// the last of those values. Without it a daily total's line rises straight
+// up to yesterday's figure at 00:00.
+function settleStart(points, start) {
+  let k = 0;
+  while (k < points.length && points[k][0] <= start + START_SETTLE_MS) k++;
+  if (k === 0) return points;
+  return [[start, points[k - 1][1]], ...points.slice(k)];
+}
+
+// ignore_brief: drop states that lasted less than `ms` before the next one,
+// such as the bogus values a template sensor can show for a second while
+// Home Assistant restarts (0.94 -> -0.74 -> 0 -> 0.93), or a blip while two
+// sensors it adds up update one after the other. The newest point is kept:
+// it is still current. Off unless a series sets it; on a sensor that really
+// changes every few seconds (power, energy counters) it would throw away
+// real data.
+function dropBrief(points, ms) {
+  if (!ms || points.length < 2) return points;
+  return points.filter((p, k) => k === points.length - 1 || points[k + 1][0] - p[0] >= ms);
+}
+
+// A state as a number, or null when it is not one (unavailable, unknown).
+function toNumber(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = typeof v === "number" ? v : parseFloat(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+// history/history_during_period minimal response -> [[ms, number|null]].
+// `value` turns the raw state string into the plotted number.
+function historyPoints(rows, value = toNumber) {
+  return (rows || []).map((r) => {
+    const ts = (r.lu !== undefined ? r.lu : r.lc) * 1000;
+    return [ts, value(r.s)];
+  });
+}
+
+// recorder/statistics_during_period -> [[ms, number]], placed like
+// apexcharts-card's statistics.align (start | middle | end; default middle).
+function statisticsPoints(rows, type, align) {
+  return (rows || []).map((r) => {
+    const s = typeof r.start === "number" ? r.start : Date.parse(r.start);
+    const e = typeof r.end === "number" ? r.end : Date.parse(r.end);
+    const t = align === "start" ? s : align === "end" ? e : (s + e) / 2;
+    const v = r[type];
+    return [t, v === null || v === undefined ? null : Number(v)];
+  });
+}
+
+function makeTransform(body) {
+  if (!body) return null;
+  // apexcharts-card's signature: (x, hass, entity), body returns the value.
+  return new Function("x", "hass", "entity", body);
+}
+
+function mergeSeries(all, s) {
+  const out = Object.assign({}, all || {}, s);
+  if (all && all.group_by && s.group_by) out.group_by = Object.assign({}, all.group_by, s.group_by);
+  if (all && all.show && s.show) out.show = Object.assign({}, all.show, s.show);
+  return out;
+}
+
+// Every config path this card draws; anything else is listed as not drawn.
+const HANDLED = [
+  "type", "show_ignored", "header", "header.show", "header.title",
+  "header.show_states", "header.colorize_states", "graph_span", "span",
+  "span.start", "span.end", "span.offset", "update_interval", "grid_options",
+  "grid_options.*", "card_mod", "card_mod.*",
+  "apex_config", "apex_config.chart", "apex_config.chart.height",
+  "apex_config.chart.toolbar", "apex_config.chart.toolbar.*",
+  "apex_config.legend", "apex_config.legend.show",
+  "apex_config.xaxis", "apex_config.xaxis.labels", "apex_config.xaxis.labels.format",
+  "yaxis", "yaxis[].id", "yaxis[].min", "yaxis[].max", "yaxis[].decimals",
+  "yaxis[].opposite", "yaxis[].apex_config", "yaxis[].apex_config.title",
+  "yaxis[].apex_config.title.text",
+  "series", "all_series_config",
+  ...["entity", "name", "type", "color", "stroke_width", "opacity", "curve",
+    "group_by", "group_by.duration", "group_by.func", "group_by.fill",
+    "statistics", "statistics.type", "statistics.period", "statistics.align",
+    "transform", "unit", "float_precision", "yaxis_id", "show", "show.in_header", "show.in_chart", "ignore_brief",
+    "show.legend_value", "show.extremas", "show.header_color_threshold", "fill_raw",
+    "color_threshold", "color_threshold[].value", "color_threshold[].color",
+  ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
+  "stacked", "apex_config.chart.type", "apex_config.colors",
+  "apex_config.dataLabels", "apex_config.dataLabels.enabled",
+  "apex_config.stroke", "apex_config.stroke.width", "apex_config.stroke.curve", "apex_config.stroke.show",
+  "apex_config.plotOptions", "apex_config.plotOptions.bar",
+  "apex_config.plotOptions.bar.columnWidth", "apex_config.plotOptions.bar.borderRadius",
+  "apex_config.xaxis.type", "apex_config.xaxis.labels.show",
+  "apex_config.xaxis.labels.datetimeFormatter", "apex_config.xaxis.labels.datetimeFormatter.day",
+  "apex_config.tooltip", "apex_config.tooltip.x", "apex_config.tooltip.x.format",
+  "apex_config.annotations", "apex_config.annotations.yaxis",
+  ...["y", "borderColor", "strokeDashArray", "label", "label.text", "label.borderColor",
+    "label.style", "label.style.*"].map((k) => `apex_config.annotations.yaxis[].${k}`),
+  ...["", ".min", ".max", ".decimalsInFloat", ".forceNiceScale", ".opposite", ".title", ".title.text"]
+    .flatMap((k) => [`apex_config.yaxis${k}`, `apex_config.yaxis[]${k}`]),
+];
+
+function ignoredKeys(config) {
+  const handled = new Set(HANDLED);
+  const out = new Set();
+  const walk = (o, path) => {
+    if (o === null || typeof o !== "object") return;
+    if (Array.isArray(o)) { o.forEach((v) => walk(v, `${path}[]`)); return; }
+    for (const [k, v] of Object.entries(o)) {
+      const p = path ? `${path}.${k}` : k;
+      if (handled.has(p) || (path && handled.has(`${path}.*`))) {
+        if (!(path && handled.has(`${path}.*`))) walk(v, p);
+      } else out.add(p);
+    }
+  };
+  walk(config, "");
+  return [...out];
+}
+
+// apexcharts' date format tokens (the common ones).
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function formatTime(ms, fmt) {
+  const d = new Date(ms), z = (n) => String(n).padStart(2, "0");
+  const tok = {
+    yyyy: () => d.getFullYear(), yy: () => z(d.getFullYear() % 100),
+    MMM: () => MONTHS[d.getMonth()], MM: () => z(d.getMonth() + 1),
+    ddd: () => DAYS[d.getDay()], dd: () => z(d.getDate()), d: () => d.getDate(),
+    HH: () => z(d.getHours()), H: () => d.getHours(), mm: () => z(d.getMinutes()),
+  };
+  return fmt.replace(/yyyy|yy|MMM|MM|ddd|dd|d|HH|H|mm/g, (t) => tok[t]());
+}
+
+function defaultTimeFormat(spanMs) {
+  return spanMs <= 2 * 86400e3 ? "HH:mm" : "dd MMM";
+}
+
+// apexcharts-card's number style: up to `precision` decimals, no trailing
+// zeros, thousands grouped ("86", "-2,982.3").
+function formatNumber(v, precision) {
+  let [int, frac = ""] = Math.abs(Number(v)).toFixed(precision).split(".");
+  frac = frac.replace(/0+$/, "");
+  int = int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const neg = Number(v) < 0 && (Number(int.replace(/,/g, "")) || Number(frac));
+  return `${neg ? "-" : ""}${int}${frac ? "." + frac : ""}`;
+}
+
+// apexcharts' color_threshold: each value takes the colour of the highest
+// threshold at or below it (the lowest threshold's colour below them all).
+function thresholdColor(thresholds, v) {
+  const t = [...thresholds].sort((a, b) => a.value - b.value);
+  let c = t[0].color;
+  for (const x of t) if (v >= x.value) c = x.color;
+  return c;
+}
+
+function thresholdPieces(thresholds) {
+  const t = [...thresholds].sort((a, b) => a.value - b.value);
+  return t.map((x, i) => {
+    const piece = { color: x.color };
+    if (i > 0) piece.gte = x.value;
+    if (i < t.length - 1) piece.lt = t[i + 1].value;
+    return piece;
+  });
+}
+
+// One entry per y axis: the card's yaxis list merged with apex_config.yaxis
+// (an object applies to every axis, a list goes by position).
+function axisConfigs(config) {
+  const apex = config.apex_config && config.apex_config.yaxis;
+  let list = config.yaxis && config.yaxis.length ? config.yaxis
+    : Array.isArray(apex) && apex.length ? apex.map(() => ({})) : [{}];
+  return list.map((y, k) => {
+    const a = (Array.isArray(apex) ? apex[k] : apex) || {};
+    const pick = (...v) => v.find((x) => x !== undefined);
+    return {
+      id: y.id,
+      min: pick(y.min, a.min), max: pick(y.max, a.max),
+      decimals: pick(y.decimals, a.decimalsInFloat),
+      opposite: pick(y.opposite, a.opposite) || false,
+      title: pick(y.apex_config && y.apex_config.title && y.apex_config.title.text,
+        a.title && a.title.text),
+    };
+  });
+}
+
+// Stacked series need one value per x: put every series on the union of
+// their timestamps. Between its own points a series holds its last value;
+// before its first point, and where it is unavailable, it counts as 0.
+function alignForStack(seriesData) {
+  const ts = [...new Set(seriesData.flatMap((d) => d.map((p) => p[0])))].sort((a, b) => a - b);
+  return seriesData.map((d) => {
+    const m = new Map(d.map((p) => [p[0], p[1]]));
+    let last = 0;
+    return ts.map((t) => {
+      if (m.has(t)) last = m.get(t) === null ? 0 : m.get(t);
+      return [t, last];
+    });
+  });
+}
+
+// Text for the HTML tooltip.
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+// Legend and tooltip entries are keyed by name, so give repeats a suffix.
+function uniqueNames(names) {
+  const seen = new Map();
+  return names.map((n) => {
+    const k = (seen.get(n) || 0) + 1;
+    seen.set(n, k);
+    return k === 1 ? n : `${n} (${k})`;
+  });
+}
+
+// apexcharts-card's default series colours (the first is the theme accent).
+const DEFAULT_COLORS = ["var(--accent-color)", "#3498db", "#e74c3c", "#9b59b6", "#f1c40f", "#2ecc71",
+  "#1abc9c", "#34495e", "#e67e22", "#7f8c8d", "#27ae60", "#2980b9", "#8e44ad"];
+
+function lastValue(points) {
+  for (let i = (points || []).length - 1; i >= 0; i--) if (points[i][1] !== null) return points[i][1];
+  return null;
+}
+
+const HELPERS = {
+  parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
+  toNumber, statisticsPoints, makeTransform, mergeSeries, ignoredKeys, formatTime,
+  defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
+  axisConfigs, alignForStack, escapeHtml, uniqueNames,
+};
+
+// ---------------------------------------------------------------- the card
+
+if (typeof customElements === "undefined") {
+  globalThis.__plotkit = HELPERS;   // tests (no DOM)
+} else {
+  let echartsPromise = null;
+  const loadEcharts = () =>
+    (echartsPromise ||= import(new URL("./echarts.esm.min.js", import.meta.url).href));
+
+  class PlotkitCard extends HTMLElement {
+    setConfig(config) {
+      if (!Array.isArray(config.series) || !config.series.length)
+        throw new Error("plotkit: series is required");
+      this._config = config;
+      this._series = config.series.map((s) => mergeSeries(config.all_series_config, s));
+      this._series.forEach((s) => { s._tf = makeTransform(s.transform); });
+      this._ignored = ignoredKeys(config);
+      this._data = this._raw = this._window = null;
+      this._seen = [];
+      this._gen = (this._gen || 0) + 1;   // a fetch started before this is discarded
+      this._build();
+      if (this.isConnected) this._startTimer();
+      if (this._hass) this._refresh();
+    }
+
+    set hass(hass) {
+      const first = !this._hass;
+      this._hass = hass;
+      if (first) { if (this.isConnected) this._refresh(); }
+      else this._live();
+      if (!this._data) this._renderHeader();   // after that, each draw renders it with the legend
+    }
+
+    _startTimer() {
+      clearInterval(this._timer);
+      const every = parseDuration(this._config && this._config.update_interval);
+      this._timer = setInterval(() => this._refresh(), every > 0 ? Math.max(every, 10e3) : 300e3);
+    }
+
+    connectedCallback() {
+      this._startTimer();
+      this._ro = new ResizeObserver(() => { if (this._chart) { this._chart.resize(); this._draw(); } });
+      if (this._plot) this._ro.observe(this._plot);
+      if (this._hass) this._refresh();
+    }
+
+    disconnectedCallback() {
+      clearInterval(this._timer);
+      clearTimeout(this._drawSoon);
+      this._drawSoon = null;
+      if (this._ro) this._ro.disconnect();
+      if (this._chart) { this._chart.dispose(); this._chart = null; }
+    }
+
+    static getStubConfig(hass) {
+      const entity = Object.keys((hass && hass.states) || {}).find((id) =>
+        id.startsWith("sensor.") && Number.isFinite(parseFloat(hass.states[id].state))) || "sensor.example";
+      return {
+        type: "custom:plotkit-card",
+        header: { show: true, title: "Last 24 hours", show_states: true },
+        graph_span: "24h",
+        series: [{ entity, group_by: { duration: "10min", func: "avg" } }],
+      };
+    }
+
+    getCardSize() {
+      return Math.ceil(this._height() / 50) + 1;
+    }
+
+    _height() {
+      const c = this._config && this._config.apex_config && this._config.apex_config.chart;
+      return (c && parseFloat(c.height)) || 280;
+    }
+
+    _build() {
+      const header = this._config.header || {};
+      this.innerHTML = `
+        <ha-card>
+          <style>
+            .pk-head { padding: 12px 16px 0; }
+            .pk-title { font-size: 16px; font-weight: 500; color: var(--primary-text-color); }
+            .pk-states { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 4px; }
+            .pk-state b { font-size: 22px; font-weight: 500; }
+            .pk-state b small { font-size: 13px; font-weight: 400; margin-left: 1px; }
+            .pk-state span { font-size: 12px; color: var(--secondary-text-color); display: block; }
+            .pk-plot { width: 100%; }
+            .pk-foot { padding: 0 16px 8px; font-size: 11px; color: var(--secondary-text-color); }
+            .pk-err { padding: 8px 16px; color: var(--error-color, #db4437); font-size: 13px; }
+          </style>
+          <div class="pk-head" ${header.show === true ? "" : "hidden"}>
+            <div class="pk-title"></div>
+            <div class="pk-states"></div>
+          </div>
+          <div class="pk-plot" style="height:${this._height()}px"></div>
+          <div class="pk-err" hidden></div>
+          <div class="pk-foot"></div>
+        </ha-card>`;
+      this.querySelector(".pk-title").textContent = header.title || "";
+      this._plot = this.querySelector(".pk-plot");
+      this._foot = this.querySelector(".pk-foot");
+      this._err = this.querySelector(".pk-err");
+      const showIgnored = this._config.show_ignored !== false && this._ignored.length > 0;
+      this._foot.hidden = !showIgnored;
+      this._foot.textContent = showIgnored ? `Plotkit ${VERSION} · not drawn: ${this._ignored.join(", ")}` : "";
+      if (this._chart) { this._chart.dispose(); this._chart = null; }
+      if (this._ro) this._ro.observe(this._plot);
+    }
+
+    // A state (string from history, number from statistics) as plotted:
+    // transform gets it unconverted, as in apexcharts-card.
+    _value(s, raw) {
+      if (!s._tf) return toNumber(raw);
+      return toNumber(s._tf(raw, this._hass, this._hass && this._hass.states[s.entity]));
+    }
+
+    _name(s) {
+      const st = this._hass && this._hass.states[s.entity];
+      return s.name || (st && st.attributes.friendly_name) || s.entity;
+    }
+
+    _color(i) {
+      const s = this._series[i], apex = this._config.apex_config || {};
+      let c = s.color || (apex.colors && apex.colors[i % apex.colors.length]) ||
+        DEFAULT_COLORS[i % DEFAULT_COLORS.length];
+      const m = /^var\((--[^),]+)\)$/.exec(c);
+      if (m) c = getComputedStyle(this).getPropertyValue(m[1]).trim() || "#ff9800";
+      return c;
+    }
+
+    _unit(s) {
+      if (s.unit !== undefined) return s.unit;
+      const st = this._hass && this._hass.states[s.entity];
+      return (st && st.attributes.unit_of_measurement) || "";
+    }
+
+    _num(s, v) {
+      if (v === null || v === undefined) return "–";
+      return formatNumber(v, s.float_precision !== undefined ? s.float_precision : 1);
+    }
+
+    _fmt(s, v) {
+      return `${this._num(s, v)} ${v === null || v === undefined ? "" : this._unit(s)}`.trim();
+    }
+
+    // What apexcharts-card shows for a series: the last plotted value (after
+    // group_by), or the live state with show.in_header: raw.
+    _current(i) {
+      const s = this._series[i];
+      if ((s.show && s.show.in_header === "raw") || !this._data) {
+        const st = this._hass && this._hass.states[s.entity];
+        return st ? this._value(s, st.state) : null;
+      }
+      return lastValue(this._data[i]);
+    }
+
+    _renderHeader() {
+      const header = (this._config && this._config.header) || {};
+      const box = this.querySelector(".pk-states");
+      if (!box || !this._hass || !header.show_states) return;
+      box.innerHTML = "";
+      this._series.forEach((s, i) => {
+        if (s.show && s.show.in_header === false) return;
+        const v = this._current(i);
+        const el = document.createElement("div");
+        el.className = "pk-state";
+        const b = document.createElement("b");
+        b.textContent = this._num(s, v);
+        if (v !== null) {
+          const u = document.createElement("small");
+          u.textContent = this._unit(s);
+          b.append(u);
+        }
+        if (s.show && s.show.header_color_threshold && s.color_threshold && v !== null)
+          b.style.color = thresholdColor(s.color_threshold, v);
+        else if (header.colorize_states) b.style.color = this._color(i);
+        const n = document.createElement("span");
+        n.textContent = this._name(s);
+        el.append(b, n);
+        box.append(el);
+      });
+    }
+
+    _group(i, now) {
+      const s = this._series[i];
+      let pts = this._raw[i];
+      if (!s.statistics && s.ignore_brief) pts = dropBrief(pts, parseDuration(s.ignore_brief));
+      if (s.statistics) return pts;
+      const g = s.group_by || {};
+      if (!g.duration || !g.func || g.func === "raw") return settleStart(pts, this._window.start);
+      return groupBy(pts, this._window.start, this._window.end, now,
+        parseDuration(g.duration), g.func, g.fill || "last");
+    }
+
+    // A state change between refreshes: add it to the raw points and regroup,
+    // as apexcharts-card does, so the chart and header follow live.
+    _live() {
+      if (!this._raw || !this._window || !this._data) return;
+      const now = Date.now();
+      const sp = this._config.span || {};
+      if (!sp.start && !sp.end) {
+        // a rolling window ("the last 24h") moves with now
+        const w = chartWindow(this._config, now);
+        if (w.end >= now) this._window = w;
+      }
+      if (now >= this._window.end) return;   // a fixed window that has ended: the next refresh moves it
+      let changed = false;
+      this._series.forEach((s, i) => {
+        if (s.statistics) return;
+        const st = this._hass.states[s.entity];
+        if (!st || st.last_updated === this._seen[i]) return;
+        this._seen[i] = st.last_updated;
+        const raw = this._raw[i];
+        const t = Math.max(Math.min(Date.parse(st.last_updated), now), raw.length ? raw[raw.length - 1][0] : 0);
+        raw.push([t, this._value(s, st.state)]);
+        this._data[i] = this._group(i, now);
+        changed = true;
+      });
+      if (changed && !this._drawSoon) {
+        this._drawSoon = setTimeout(() => { this._drawSoon = null; this._draw(); }, 2000);
+      }
+    }
+
+    async _refresh() {
+      if (!this._hass || !this._config) return;
+      if (this._busy) { this._again = true; return; }
+      this._busy = true;
+      const gen = this._gen;
+      try {
+        const now = Date.now();
+        const { start, end } = chartWindow(this._config, now);
+        const iso = (ms) => new Date(ms).toISOString();
+        const plain = this._series.filter((s) => !s.statistics).map((s) => s.entity);
+        const hist = plain.length
+          ? await this._hass.callWS({
+              type: "history/history_during_period",
+              start_time: iso(start), end_time: iso(Math.min(end, now)),
+              entity_ids: [...new Set(plain)], minimal_response: true,
+              no_attributes: true, significant_changes_only: false,
+            })
+          : {};
+        const stats = {};
+        for (const s of this._series.filter((x) => x.statistics)) {
+          const period = s.statistics.period || "hour";
+          const type = s.statistics.type || "mean";
+          const key = `${period}|${type}`;
+          if (!stats[key]) stats[key] = { period, type, ids: new Set() };
+          stats[key].ids.add(s.entity);
+        }
+        for (const q of Object.values(stats)) {
+          q.result = await this._hass.callWS({
+            type: "recorder/statistics_during_period",
+            start_time: iso(start), end_time: iso(end),
+            statistic_ids: [...q.ids], period: q.period, types: [q.type],
+          });
+        }
+        if (gen !== this._gen) return;   // the config changed while fetching
+        this._window = { start, end };
+        this._seen = [];
+        this._raw = this._series.map((s, i) => {
+          if (s.statistics) {
+            const q = stats[`${s.statistics.period || "hour"}|${s.statistics.type || "mean"}`];
+            return statisticsPoints(q.result[s.entity], q.type, s.statistics.align)
+              .map(([t, v]) => [t, v === null ? null : this._value(s, v)]);
+          }
+          const pts = historyPoints(hist[s.entity], (raw) => this._value(s, raw));
+          const st = this._hass.states[s.entity];
+          if (end > now) {   // the live state belongs only in a window that is still open
+            if (st) {
+              pts.push([now, this._value(s, st.state)]);
+              this._seen[i] = st.last_updated;
+            }
+          } else if (pts.length) {
+            pts.push([end, pts[pts.length - 1][1]]);   // a closed window: hold the last state to its end
+          }
+          return pts;
+        });
+        this._data = this._series.map((s, i) => this._group(i, now));
+        this._err.hidden = true;
+        this._renderHeader();
+        await this._draw();
+      } catch (e) {
+        this._err.hidden = false;
+        this._err.textContent = `plotkit: ${e.message || e}`;
+        console.error("plotkit", e);
+      } finally {
+        this._busy = false;
+        if (this._again) { this._again = false; this._refresh(); }
+      }
+    }
+
+    async _draw() {
+      if (!this._data || !this._plot) return;
+      const echarts = await loadEcharts();
+      if (!this._chart) this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
+      const css = getComputedStyle(this);
+      const text = css.getPropertyValue("--primary-text-color").trim() || "#212121";
+      const sub = css.getPropertyValue("--secondary-text-color").trim() || "#727272";
+      const grid = css.getPropertyValue("--divider-color").trim() || "rgba(127,127,127,.2)";
+      const cfg = this._config;
+      const apex = cfg.apex_config || {};
+      const width = this._plot.clientWidth || 400;
+      const span = this._window.end - this._window.start;
+
+      // ---- y axes
+      const ycfg = axisConfigs(cfg);
+      const axisIndex = (s) => {
+        if (!s.yaxis_id) return 0;
+        const i = ycfg.findIndex((y) => y.id === s.yaxis_id);
+        return i < 0 ? 0 : i;
+      };
+      const soft = (v, f) => typeof v === "string" && v.startsWith("~")
+        ? (r) => f(r, parseFloat(v.slice(1)))
+        : (typeof v === "number" ? v : undefined);
+      const axes = ycfg.map((y, k) => ({
+        type: "value",
+        position: y.opposite ? "right" : "left",
+        alignTicks: k > 0,                        // share the first axis's gridlines
+        scale: true,                              // fit the data; zero only if it is in range
+        minInterval: y.decimals !== undefined ? Math.pow(10, -y.decimals) : undefined,
+        min: soft(y.min, (r, n) => Math.min(r.min, n)),
+        max: soft(y.max, (r, n) => Math.max(r.max, n)),
+        name: y.title || "", nameLocation: "middle", nameGap: 46,
+        nameTextStyle: { color: sub },
+        axisLabel: {
+          color: sub,
+          formatter: y.decimals !== undefined ? (v) => formatNumber(v, y.decimals) : undefined,
+        },
+        splitLine: { show: k === 0, lineStyle: { color: grid, type: "dashed" } },
+      }));
+
+      // ---- series
+      const stroke = apex.stroke || {};
+      const defaultKind = { bar: "column", area: "area" }[apex.chart && apex.chart.type] || "line";
+      const bar = (apex.plotOptions && apex.plotOptions.bar) || {};
+      // A series with show.in_chart: false is only in the header. `shown`
+      // maps each ECharts series (k) to its config series (i).
+      const shown = this._series.map((s, i) => i)
+        .filter((i) => !(this._series[i].show && this._series[i].show.in_chart === false));
+      const names = uniqueNames(shown.map((i) => this._name(this._series[i])));
+      const columns = shown.filter((i) => (this._series[i].type || defaultKind) === "column").length || 1;
+      let data = shown.map((i) => this._data[i]);
+      if (cfg.stacked) data = alignForStack(data);
+      const visualMap = [];
+      const series = shown.map((i, k) => {
+        const s = this._series[i];
+        const kind = s.type || defaultKind;
+        const color = this._color(i);
+        const base = {
+          name: names[k], data: data[k], yAxisIndex: axisIndex(s),
+          itemStyle: { color },
+          emphasis: { disabled: true },
+          stack: cfg.stacked ? `axis${axisIndex(s)}` : undefined,
+          // Stacked: draw the lower series on top. A series that adds nothing
+          // shares its top edge with the one below; drawn last, its stroke
+          // would paint that edge its own colour, as if it tracked the series
+          // below it.
+          z: cfg.stacked ? 2 + shown.length - k : undefined,
+        };
+        if (s.color_threshold && s.color_threshold.length) {
+          visualMap.push({ type: "piecewise", show: false, seriesIndex: k, dimension: 1,
+            pieces: thresholdPieces(s.color_threshold) });
+        }
+        const ext = s.show && s.show.extremas;
+        if (ext) {
+          const fmt = (p) => this._num(s, Array.isArray(p.value) ? p.value[1] : p.value);
+          base.markPoint = {
+            symbol: "circle", symbolSize: 6, silent: true,
+            label: { show: true, position: "top", color: text, fontSize: 11, formatter: fmt },
+            data: [ext !== "min" && { type: "max" }, ext !== "max" && { type: "min" }].filter(Boolean),
+          };
+        }
+        if (kind === "column") {
+          return Object.assign(base, {
+            type: "bar",
+            barWidth: bar.columnWidth ? `${parseFloat(bar.columnWidth) / columns}%` : undefined,
+            barMaxWidth: bar.columnWidth ? undefined : 28,
+            barGap: "10%",
+            itemStyle: Object.assign({}, base.itemStyle, {
+              opacity: s.opacity !== undefined ? s.opacity : 1,
+              borderRadius: bar.borderRadius ? [bar.borderRadius, bar.borderRadius, 0, 0] : 0,
+            }),
+          });
+        }
+        const curve = s.curve || stroke.curve || "smooth";
+        const lw = s.stroke_width !== undefined ? s.stroke_width
+          : typeof stroke.width === "number" ? stroke.width : 5;
+        return Object.assign(base, {
+          type: "line", showSymbol: false, connectNulls: false,
+          smooth: curve === "smooth" || curve === "monotoneCubic" ? 0.3 : false,
+          smoothMonotone: "x",
+          step: curve === "stepline" ? "end" : false,
+          lineStyle: { width: lw, opacity: s.opacity !== undefined ? s.opacity : 1 },
+          areaStyle: kind === "area" ? { opacity: s.opacity !== undefined ? s.opacity * 0.5 : 0.25 } : undefined,
+        });
+      });
+
+      // ---- y annotations: a dashed line and label, on the first axis
+      const notes = (apex.annotations && apex.annotations.yaxis) || [];
+      if (notes.length) {
+        const host = series.find((x) => x.yAxisIndex === 0) || series[0];
+        host.markLine = {
+          silent: true, symbol: "none",
+          data: notes.map((n) => ({
+            yAxis: n.y,
+            lineStyle: { color: n.borderColor || sub, type: n.strokeDashArray ? "dashed" : "solid", width: 1 },
+            label: {
+              show: !!(n.label && n.label.text), formatter: (n.label && n.label.text) || "",
+              position: "insideEndTop", color: (n.label && n.label.style && n.label.style.color) || text,
+              backgroundColor: n.label && n.label.style && n.label.style.background,
+              padding: [2, 4], borderRadius: 2, fontSize: 11,
+            },
+          })),
+        };
+      }
+
+      // ---- legend, with each series' current value as apexcharts-card shows it
+      const legendCfg = apex.legend;
+      const legend = legendCfg && legendCfg.show !== undefined ? legendCfg.show : series.length > 1;
+      const index = Object.fromEntries(names.map((n, k) => [n, shown[k]]));
+      const legendText = (name) => {
+        const i = index[name], s = this._series[i];
+        return s.show && s.show.legend_value === false ? name : `${name}: ${this._fmt(s, this._current(i))}`;
+      };
+      let rows = 0;
+      if (legend) {
+        let x = width;
+        for (const s of series) {
+          const w = legendText(s.name).length * 6.6 + 34;
+          if (x + w > width - 16) { rows++; x = 0; }
+          x += w;
+        }
+      }
+
+      // ---- x axis and tooltip time formats
+      const xl = (apex.xaxis && apex.xaxis.labels) || {};
+      const xfmt = xl.format || (span > 2 * 86400e3 && xl.datetimeFormatter && xl.datetimeFormatter.day)
+        || defaultTimeFormat(span);
+      const tfmt = (apex.tooltip && apex.tooltip.x && apex.tooltip.x.format)
+        || (span <= 2 * 86400e3 ? "ddd HH:mm" : "ddd dd MMM");
+      const xLabels = xl.show !== false;
+
+      this._chart.setOption({
+        animation: false,
+        textStyle: { color: text },
+        grid: { left: 64, right: axes.some((a) => a.position === "right") ? 64 : 16,
+          top: 16, bottom: (xLabels ? 30 : 10) + rows * 22 },
+        legend: { show: legend, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
+          itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText },
+        tooltip: {
+          trigger: "axis",
+          formatter: (items) => {
+            if (!items.length) return "";
+            return [formatTime(items[0].axisValue, tfmt), ...items.map((it) => {
+              const s = this._series[shown[it.seriesIndex]];
+              const v = Array.isArray(it.value) ? it.value[1] : it.value;
+              return `${it.marker}${escapeHtml(it.seriesName)}: <b>${escapeHtml(this._fmt(s, v))}</b>`;
+            })].join("<br>");
+          },
+        },
+        visualMap,
+        xAxis: {
+          type: "time", min: this._window.start, max: this._window.end,
+          axisLabel: { show: xLabels, color: sub, hideOverlap: true, formatter: (v) => formatTime(v, xfmt) },
+          splitLine: { show: false },
+        },
+        yAxis: axes,
+        series,
+      }, { notMerge: true });
+      this._renderHeader();
+    }
+  }
+
+  if (!customElements.get("plotkit-card")) {
+    customElements.define("plotkit-card", PlotkitCard);
+    window.customCards = window.customCards || [];
+    window.customCards.push({
+      type: "plotkit-card", name: "Plotkit",
+      description: "History charts drawn with Apache ECharts; reads apexcharts-card configs.",
+      preview: false,
+      documentationURL: "https://github.com/richy759/plotkit",
+    });
+    console.info(`%c PLOTKIT %c v${VERSION} `, "background:#555;color:#fff", "");
+  }
+}

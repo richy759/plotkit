@@ -1,0 +1,14 @@
+{
+  "name": "plotkit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "History charts for Home Assistant dashboards, drawn with Apache ECharts; reads apexcharts-card configs.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

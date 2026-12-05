@@ -1,0 +1,158 @@
+// Tests for Plotkit's pure helpers (no DOM, no Home Assistant).
+// Run with: node --test
+import test from "node:test";
+import assert from "node:assert/strict";
+
+await import("../dist/plotkit.js");
+const H = globalThis.__plotkit;
+
+// Drop undefined fields, as a config read from YAML would not have them.
+const clean = (x) => JSON.parse(JSON.stringify(x));
+const local = (...a) => new Date(...a).getTime();
+
+test("parseDuration", () => {
+  assert.deepEqual(["5min", "24h", "30d", "-1min", "15min", "1w", "5m", "31day"].map(H.parseDuration),
+    [300e3, 86400e3, 30 * 86400e3, -60e3, 900e3, 604800e3, 300e3, 31 * 86400e3]);
+  assert.equal(H.parseDuration("1y"), 365.25 * 86400e3);
+  assert.equal(H.parseDuration(undefined), null);
+  assert.throws(() => H.parseDuration("5 fortnights"));
+});
+
+test("chartWindow", () => {
+  const now = local(2026, 11, 5, 14, 30);
+  assert.deepEqual(H.chartWindow({ graph_span: "24h", span: { start: "day" } }, now),
+    { start: local(2026, 11, 5), end: local(2026, 11, 6) });
+  const w = H.chartWindow({ graph_span: "30d", span: { end: "day" } }, now);
+  assert.equal(w.end, local(2026, 11, 6));
+  assert.equal(w.start, w.end - 30 * 86400e3);
+  assert.deepEqual(H.chartWindow({ graph_span: "1h" }, now), { start: now - 3600e3, end: now });
+  assert.equal(H.chartWindow({ graph_span: "30d", span: { start: "month", offset: "-1min" } }, now).start,
+    local(2026, 10, 30, 23, 59));
+});
+
+test("groupBy: avg, a gap for unavailable, hold when empty", () => {
+  const pts = [[0, 10], [60e3, 20], [400e3, null], [700e3, 40]];
+  assert.deepEqual(H.groupBy(pts, 0, 1200e3, 1e12, 300e3, "avg", "last"),
+    [[0, 20], [300e3, null], [600e3, 40], [900e3, 40]]);
+});
+
+test("groupBy: buckets stop at now", () => {
+  const pts = [[0, 10], [60e3, 20], [400e3, null], [700e3, 40]];
+  assert.deepEqual(H.groupBy(pts, 0, 1200e3, 650e3, 300e3, "last", "last"),
+    [[0, 20], [300e3, null], [600e3, 40]]);
+});
+
+test("groupBy: the state from before the start is held, not aggregated", () => {
+  assert.deepEqual(H.groupBy([[-5, 7]], 0, 900e3, 1e12, 300e3, "max", "last"),
+    [[0, 7], [300e3, 7], [600e3, 7]]);
+  // a monthly total that still shows last month's figure just after midnight
+  assert.deepEqual(H.groupBy([[0, 28], [12, 93.4], [29, 90.1], [10e3, 0], [20e3, -0.01]],
+    0, 600e3, 1e12, 300e3, "max", "last"), [[0, 0], [300e3, -0.01]]);
+  // a change a few seconds in is real and is bucketed
+  assert.deepEqual(H.groupBy([[0, 5], [3e3, 7]], 0, 600e3, 1e12, 300e3, "max", "last"),
+    [[0, 7], [300e3, 7]]);
+});
+
+test("groupBy: fill and unknown func", () => {
+  assert.deepEqual(H.groupBy([[10e3, 1]], 0, 900e3, 1e12, 300e3, "last", "zero"), [[0, 1], [300e3, 0], [600e3, 0]]);
+  assert.deepEqual(H.groupBy([[10e3, 1]], 0, 900e3, 1e12, 300e3, "last", "null"), [[0, 1], [300e3, null], [600e3, null]]);
+  assert.throws(() => H.groupBy([], 0, 1, 1, 1, "mode", "last"));
+  assert.throws(() => H.groupBy([], 0, 1, 1, 1, undefined, "last"));
+  // a zero or negative bucket would never reach the end
+  assert.throws(() => H.groupBy([[0, 1]], 0, 900e3, 1e12, 0, "avg", "last"));
+  assert.throws(() => H.groupBy([[0, 1]], 0, 900e3, 1e12, -300e3, "avg", "last"));
+});
+
+test("settleStart", () => {
+  assert.deepEqual(H.settleStart([[0, 11.47], [5, 0.56], [13, 0.47], [12600, 0.48]], 0), [[0, 0.47], [12600, 0.48]]);
+  assert.deepEqual(H.settleStart([[-50, 3], [0, 4], [9000, 5]], 0), [[0, 4], [9000, 5]]);
+  assert.deepEqual(H.settleStart([[9000, 5]], 0), [[9000, 5]]);
+});
+
+test("dropBrief", () => {
+  const p = [[0, 1], [10e3, 2], [10.5e3, -9], [11e3, 0], [12e3, 3], [60e3, 4]];
+  assert.deepEqual(H.dropBrief(p, 15e3), [[12e3, 3], [60e3, 4]]);
+  assert.deepEqual(H.dropBrief([[0, 1], [20e3, 2], [40e3, 3]], 15e3), [[0, 1], [20e3, 2], [40e3, 3]]);
+  assert.deepEqual(H.dropBrief(p, 0), p);
+  assert.deepEqual(H.dropBrief([[5, 1]], 15e3), [[5, 1]]);
+});
+
+test("historyPoints and statisticsPoints", () => {
+  assert.deepEqual(H.historyPoints([{ s: "1.5", lu: 10 }, { s: "unavailable", lu: 20 }]), [[10000, 1.5], [20000, null]]);
+  // a transform sees the raw state, so it can map "on"/"off"
+  assert.deepEqual(H.historyPoints([{ s: "on", lu: 1 }, { s: "off", lu: 2 }], (x) => H.toNumber(x === "on" ? 1 : 0)),
+    [[1000, 1], [2000, 0]]);
+  assert.deepEqual([H.toNumber("2.5"), H.toNumber(3), H.toNumber(null), H.toNumber(undefined), H.toNumber("unknown"), H.toNumber(NaN)],
+    [2.5, 3, null, null, null, null]);
+  const rows = [{ start: 0, end: 3600e3, state: 5 }];
+  assert.deepEqual(H.statisticsPoints(rows, "state"), [[1800e3, 5]]);
+  assert.deepEqual(H.statisticsPoints(rows, "state", "start"), [[0, 5]]);
+  assert.deepEqual(H.statisticsPoints(rows, "state", "end"), [[3600e3, 5]]);
+});
+
+test("makeTransform and mergeSeries", () => {
+  assert.ok(Math.abs(H.makeTransform("return x * 0.621371;")(100) - 62.1371) < 1e-9);
+  assert.equal(H.makeTransform(""), null);
+  assert.deepEqual(H.mergeSeries({ type: "area", group_by: { func: "last", duration: "5m" } },
+    { entity: "sensor.a", group_by: { func: "max" } }),
+  { type: "area", entity: "sensor.a", group_by: { func: "max", duration: "5m" } });
+});
+
+test("ignoredKeys lists what is not drawn", () => {
+  assert.deepEqual(H.ignoredKeys({
+    type: "custom:plotkit-card", series: [{ entity: "sensor.a", invert: true }],
+    apex_config: { fill: { type: "gradient" }, chart: { height: 200 } },
+  }), ["series[].invert", "apex_config.fill"]);
+  assert.deepEqual(H.ignoredKeys({ series: [{ entity: "sensor.a", ignore_brief: "15s", show: { in_chart: false } }] }), []);
+});
+
+test("formatTime and defaultTimeFormat", () => {
+  const t = local(2026, 10, 6, 9, 5);
+  assert.equal(H.formatTime(t, "dd MMM"), "06 Nov");
+  assert.equal(H.formatTime(t, "HH:mm"), "09:05");
+  assert.equal(H.formatTime(t, "ddd dd MMM yyyy"), "Fri 06 Nov 2026");
+  assert.deepEqual([H.defaultTimeFormat(86400e3), H.defaultTimeFormat(30 * 86400e3)], ["HH:mm", "dd MMM"]);
+});
+
+test("formatNumber matches apexcharts-card", () => {
+  assert.deepEqual([H.formatNumber(86.0, 1), H.formatNumber(-2982.34, 1), H.formatNumber(77.84, 1),
+    H.formatNumber(-61, 0), H.formatNumber(-0.04, 1)], ["86", "-2,982.3", "77.8", "-61", "0"]);
+});
+
+test("lastValue skips gaps", () => {
+  assert.equal(H.lastValue([[0, 1], [1, 2], [2, null]]), 2);
+  assert.equal(H.lastValue([]), null);
+});
+
+test("color thresholds", () => {
+  const th = [{ value: -100, color: "g" }, { value: 0, color: "g" }, { value: 0.01, color: "r" }];
+  assert.deepEqual([-5, 0, 0.005, 0.01, 3, -500].map((v) => H.thresholdColor(th, v)), ["g", "g", "g", "r", "r", "g"]);
+  assert.deepEqual(H.thresholdPieces(th),
+    [{ color: "g", lt: 0 }, { color: "g", gte: 0, lt: 0.01 }, { color: "r", gte: 0.01 }]);
+});
+
+test("axisConfigs merges yaxis with apex_config.yaxis", () => {
+  const ev = {
+    yaxis: [{ id: "power" }, { id: "soc", opposite: true }],
+    apex_config: { yaxis: [{ title: { text: "Power (W)" }, decimalsInFloat: 0 },
+      { opposite: true, title: { text: "Charge (%)" }, min: 0, max: 100 }] },
+  };
+  assert.deepEqual(clean(H.axisConfigs(ev)), [
+    { id: "power", decimals: 0, opposite: false, title: "Power (W)" },
+    { id: "soc", min: 0, max: 100, opposite: true, title: "Charge (%)" }]);
+  assert.deepEqual(clean(H.axisConfigs({ apex_config: { yaxis: { min: 10.5, max: 15, decimalsInFloat: 1 } } })),
+    [{ min: 10.5, max: 15, decimals: 1, opposite: false }]);
+});
+
+test("alignForStack holds each series' last value, 0 before its first", () => {
+  assert.deepEqual(H.alignForStack([[[0, 1], [5, 2]], [[5, 3], [9, 4]]]),
+    [[[0, 1], [5, 2], [9, 2]], [[0, 0], [5, 3], [9, 4]]]);
+  // two raw sensors that update at different moments: no saw-tooth to 0
+  assert.deepEqual(H.alignForStack([[[0, 10], [20, 11]], [[10, 5], [30, null]]]),
+    [[[0, 10], [10, 10], [20, 11], [30, 11]], [[0, 0], [10, 5], [20, 5], [30, 0]]]);
+});
+
+test("escapeHtml and uniqueNames", () => {
+  assert.equal(H.escapeHtml(`<b>"Tom's" & co</b>`), "&lt;b&gt;&quot;Tom&#39;s&quot; &amp; co&lt;/b&gt;");
+  assert.deepEqual(H.uniqueNames(["Power", "Power", "Solar", "Power"]), ["Power", "Power (2)", "Solar", "Power (3)"]);
+});
