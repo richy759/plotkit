@@ -27,8 +27,14 @@ jobs:
     env:
       TZ: Europe/London
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # actions/checkout cannot fetch a SHA-256 repository (it starts a
+      # SHA-1 one), so check out with plain git.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - run: node --test
