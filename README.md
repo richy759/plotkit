@@ -6,7 +6,7 @@ History charts for Home Assistant dashboards, drawn with
 change `type: custom:apexcharts-card` to `type: custom:plotkit-card` and the
 chart draws.
 
-![Four Plotkit charts: battery charge and power with two axes, a stacked area of charge by source, daily miles as columns, and savings lines](docs/screenshot.png)
+![Two Plotkit charts: monthly solar profit and battery savings as columns, and a day of grid power as a line with its highest and lowest points marked](docs/screenshot.png)
 
 <!-- ha-marketplace:exclude-start -->
 [![Open in the Home Assistant Marketplace](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=richy759&repository=plotkit&category=plugin)
