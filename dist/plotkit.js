@@ -226,6 +226,18 @@ function makeTransform(body) {
   return new Function("x", "hass", "entity", body);
 }
 
+// `entities` stands in for `series`, as in apexcharts-card: auto-entities
+// fills `entities` with the sensors it matched (and the card's own `series`
+// is then usually empty). An entry may be a bare entity id.
+function withSeries(config) {
+  if (!config) return config;
+  const out = Object.assign({}, config);
+  if (out.entities) { out.series = out.entities; delete out.entities; }
+  if (Array.isArray(out.series))
+    out.series = out.series.map((s) => (typeof s === "string" ? { entity: s } : s));
+  return out;
+}
+
 function mergeSeries(all, s) {
   const out = Object.assign({}, all || {}, s);
   if (all && all.group_by && s.group_by) out.group_by = Object.assign({}, all.group_by, s.group_by);
@@ -408,7 +420,7 @@ function pieSize(v) {
 
 const HELPERS = {
   parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
-  mergeTail, toNumber, statisticsPoints, makeTransform, mergeSeries, ignoredKeys, formatTime,
+  mergeTail, toNumber, statisticsPoints, makeTransform, withSeries, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize,
 };
@@ -426,9 +438,17 @@ if (typeof customElements === "undefined") {
   const TAIL_MARGIN_MS = 120e3;
   // and the whole window again this often, in case anything was missed.
   const FULL_EVERY_MS = 6 * 3600e3;
+  // The plot keeps at least this height however long the legend; each y axis
+  // after the first on a side takes this much more width.
+  const MIN_PLOT_PX = 160;
+  const AXIS_W = 56;
+  // A legend row: 12 px text and the 14 px itemGap, which ECharts also puts
+  // between rows.
+  const LEGEND_ROW = 26;
 
   class PlotkitCard extends HTMLElement {
     setConfig(config) {
+      config = withSeries(config);
       if (!Array.isArray(config.series) || !config.series.length)
         throw new Error("plotkit: series is required");
       this._config = config;
@@ -817,7 +837,7 @@ if (typeof customElements === "undefined") {
       };
       const rows = legend ? this._legendRows(slices.map((x) => legendText(x.name)), width) : 0;
       const height = this._plot.clientHeight || this._height();
-      const room = height - rows * 22 - 12;   // above the legend
+      const room = height - rows * LEGEND_ROW - 12;   // above the legend
       const r = Math.max(Math.min(room, width - 32) / 2, 24);
       const cy = 6 + room / 2;
       const donut = this._kind === "donut";
@@ -890,9 +910,12 @@ if (typeof customElements === "undefined") {
       const soft = (v, f) => typeof v === "string" && v.startsWith("~")
         ? (r) => f(r, parseFloat(v.slice(1)))
         : (typeof v === "number" ? v : undefined);
+      // A second axis on the same side sits outside the first, as in apexcharts.
+      const sideCount = { left: 0, right: 0 };
       const axes = ycfg.map((y, k) => ({
         type: "value",
         position: y.opposite ? "right" : "left",
+        offset: AXIS_W * sideCount[y.opposite ? "right" : "left"]++,
         alignTicks: k > 0,                        // share the first axis's gridlines
         scale: true,                              // fit the data; zero only if it is in range
         minInterval: y.decimals !== undefined ? Math.pow(10, -y.decimals) : undefined,
@@ -1005,6 +1028,15 @@ if (typeof customElements === "undefined") {
         return s.show && s.show.legend_value === false ? name : `${name}: ${this._fmt(s, this._current(i))}`;
       };
       const rows = legend ? this._legendRows(series.map((s) => legendText(s.name)), width) : 0;
+      // A long legend (auto-entities can match a dozen sensors) gets room
+      // below the plot rather than squeezing it: the card grows past its set
+      // height when the plot would be left less than MIN_PLOT_PX.
+      const xRoom = ((apex.xaxis && apex.xaxis.labels) || {}).show !== false ? 30 : 10;
+      const want = Math.max(this._height(), 16 + MIN_PLOT_PX + xRoom + rows * LEGEND_ROW);
+      if (this._plot.clientHeight !== want) {
+        this._plot.style.height = `${want}px`;
+        this._chart.resize();
+      }
 
       // ---- x axis and tooltip time formats
       const xl = (apex.xaxis && apex.xaxis.labels) || {};
@@ -1017,8 +1049,9 @@ if (typeof customElements === "undefined") {
       this._chart.setOption({
         animation: false,
         textStyle: { color: text },
-        grid: { left: 64, right: axes.some((a) => a.position === "right") ? 64 : 16,
-          top: 16, bottom: (xLabels ? 30 : 10) + rows * 22 },
+        grid: { left: 64 + AXIS_W * Math.max(sideCount.left - 1, 0),
+          right: sideCount.right ? 64 + AXIS_W * (sideCount.right - 1) : 16,
+          top: 16, bottom: (xLabels ? 30 : 10) + rows * LEGEND_ROW },
         legend: { show: legend, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
           itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText },
         tooltip: {

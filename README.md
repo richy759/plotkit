@@ -87,6 +87,7 @@ otherwise.
 | `stacked` | Stacks series that share a y axis. |
 | `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. |
 | `all_series_config` | Defaults for every series. |
+| `entities` | Stands in for `series`, as in apexcharts-card. This is how [auto-entities](https://github.com/thomasloven/lovelace-auto-entities) fills a chart with the sensors it matched; an entry may be a bare entity id. |
 | `show_ignored` | Plotkit only. `false` hides the "not drawn" line. |
 
 ### Series
@@ -209,6 +210,9 @@ than 15 seconds and would be dropped.
   (ECharts' LTTB sampling). The tooltip shows the points drawn.
 - **Pie and donut slices are labelled with their share** (`84%`), not their
   value, and a donut has the total in its middle.
+- **A long legend makes the card taller** rather than squeezing the plot:
+  the plot keeps at least 160 px however many series there are. A second y
+  axis on the same side sits outside the first.
 - No zoom toolbar, no visual editor yet.
 
 ## Development

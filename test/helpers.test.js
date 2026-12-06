@@ -191,3 +191,10 @@ test("chartType and pieSize", () => {
   // zero, negative and unavailable values draw no slice
   assert.deepEqual([6.49, 0, -0.2, null, NaN, "1"].map(H.pieSize), [6.49, 0, 0, 0, 0, 0]);
 });
+
+test("withSeries: entities (auto-entities) stand in for series", () => {
+  const c = { type: "x", series: [], entities: [{ entity: "sensor.a", name: "A" }, "sensor.b"] };
+  assert.deepEqual(H.withSeries(c), { type: "x", series: [{ entity: "sensor.a", name: "A" }, { entity: "sensor.b" }] });
+  assert.equal(c.entities.length, 2);   // the config passed in is left alone
+  assert.deepEqual(H.withSeries({ series: [{ entity: "sensor.a" }] }), { series: [{ entity: "sensor.a" }] });
+});
