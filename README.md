@@ -85,7 +85,7 @@ otherwise.
 | `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
 | `chart_type` | `line` (the default: lines, areas and columns), `pie` or `donut`; see [Pie and donut](#pie-and-donut). Other types draw as lines and are listed as not drawn. |
 | `stacked` | Stacks series that share a y axis. |
-| `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. |
+| `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. `decimals` labels the axis with exactly that many places, and is how many its series show (legend, header, tooltip) unless they set `float_precision`. |
 | `all_series_config` | Defaults for every series. |
 | `entities` | Stands in for `series`, as in apexcharts-card. This is how [auto-entities](https://github.com/thomasloven/lovelace-auto-entities) fills a chart with the sensors it matched; an entry may be a bare entity id. |
 | `show_ignored` | Plotkit only. `false` hides the "not drawn" line. |
@@ -210,6 +210,8 @@ than 15 seconds and would be dropped.
   (ECharts' LTTB sampling). The tooltip shows the points drawn.
 - **Pie and donut slices are labelled with their share** (`84%`), not their
   value, and a donut has the total in its middle.
+- **A series shows its axis's `decimals`** when it sets no
+  `float_precision`; apexcharts-card shows 1 place whatever the axis says.
 - **A long legend makes the card taller** rather than squeezing the plot:
   the plot keeps at least 160 px however many series there are. A second y
   axis on the same side sits outside the first.

@@ -198,3 +198,10 @@ test("withSeries: entities (auto-entities) stand in for series", () => {
   assert.equal(c.entities.length, 2);   // the config passed in is left alone
   assert.deepEqual(H.withSeries({ series: [{ entity: "sensor.a" }] }), { series: [{ entity: "sensor.a" }] });
 });
+
+test("formatNumber: fixed keeps trailing zeros", () => {
+  assert.equal(H.formatNumber(3.8, 2), "3.8");
+  assert.equal(H.formatNumber(3.8, 2, true), "3.80");
+  assert.equal(H.formatNumber(4, 2, true), "4.00");
+  assert.equal(H.formatNumber(-2000, 0, true), "-2,000");
+});

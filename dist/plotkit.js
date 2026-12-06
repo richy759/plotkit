@@ -318,9 +318,10 @@ function defaultTimeFormat(spanMs) {
 
 // apexcharts-card's number style: up to `precision` decimals, no trailing
 // zeros, thousands grouped ("86", "-2,982.3").
-function formatNumber(v, precision) {
+// `fixed` keeps the trailing zeros ("3.80"), as an axis with `decimals` shows.
+function formatNumber(v, precision, fixed = false) {
   let [int, frac = ""] = Math.abs(Number(v)).toFixed(precision).split(".");
-  frac = frac.replace(/0+$/, "");
+  if (!fixed) frac = frac.replace(/0+$/, "");
   int = int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   const neg = Number(v) < 0 && (Number(int.replace(/,/g, "")) || Number(frac));
   return `${neg ? "-" : ""}${int}${frac ? "." + frac : ""}`;
@@ -454,6 +455,14 @@ if (typeof customElements === "undefined") {
       this._config = config;
       this._series = config.series.map((s) => mergeSeries(config.all_series_config, s));
       this._series.forEach((s) => { s._tf = makeTransform(s.transform); });
+      // A series without float_precision shows its values with its y axis's
+      // decimals, so the legend, header and tooltip agree with the axis.
+      const ycfg = axisConfigs(config);
+      this._series.forEach((s) => {
+        const y = ycfg[Math.max(ycfg.findIndex((a) => s.yaxis_id && a.id === s.yaxis_id), 0)];
+        s._precision = s.float_precision !== undefined ? s.float_precision
+          : y && y.decimals !== undefined ? y.decimals : 1;
+      });
       this._ignored = ignoredKeys(config);
       this._kind = chartType(config);
       if (config.chart_type && config.chart_type !== this._kind) this._ignored.push(`chart_type: ${config.chart_type}`);
@@ -623,7 +632,7 @@ if (typeof customElements === "undefined") {
 
     _num(s, v) {
       if (v === null || v === undefined) return "–";
-      return formatNumber(v, s.float_precision !== undefined ? s.float_precision : 1);
+      return formatNumber(v, s._precision);
     }
 
     _fmt(s, v) {
@@ -925,7 +934,7 @@ if (typeof customElements === "undefined") {
         nameTextStyle: { color: sub },
         axisLabel: {
           color: sub,
-          formatter: y.decimals !== undefined ? (v) => formatNumber(v, y.decimals) : undefined,
+          formatter: y.decimals !== undefined ? (v) => formatNumber(v, y.decimals, true) : undefined,
         },
         splitLine: { show: k === 0, lineStyle: { color: grid, type: "dashed" } },
       }));
