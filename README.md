@@ -83,6 +83,7 @@ otherwise.
 | `graph_span` | Durations like `24h`, `30d`, `1month`, `1y`. Units: `ms`, `s`, `min`/`m`, `h`, `d`, `w`, `month`/`mo`, `y`. |
 | `span.start`, `span.end`, `span.offset` | `minute`, `hour`, `day`, `week` (Monday), `month`, `year`. |
 | `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
+| `chart_type` | `line` (the default: lines, areas and columns), `pie` or `donut`; see [Pie and donut](#pie-and-donut). Other types draw as lines and are listed as not drawn. |
 | `stacked` | Stacks series that share a y axis. |
 | `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. |
 | `all_series_config` | Defaults for every series. |
@@ -127,6 +128,36 @@ Accepted but with no effect: `fill_raw`, `apex_config.dataLabels`,
 Not drawn (listed at the foot of the card): gradient fills
 (`apex_config.fill`), formatter functions (`EVAL:` in tooltips and axis
 labels), axis title styles, and anything else not named above.
+
+### Pie and donut
+
+```yaml
+type: custom:plotkit-card
+chart_type: donut
+header:
+  show: true
+  title: Savings today
+graph_span: 24h
+span:
+  start: day
+series:
+  - entity: sensor.tariff_saving_today
+    name: Tariff
+  - entity: sensor.battery_saving_today
+    name: Battery
+  - entity: sensor.solar_saving_today
+    name: Solar
+```
+
+Each series is one slice, sized by its current value: the value the header
+would show (the last plotted value, after `group_by`, or the live state with
+`show.in_header: raw`). Slices are labelled with their share; the legend and
+tooltip give the values.
+
+A slice whose value is zero, negative or unavailable is not drawn, but stays
+in the legend with its value. A donut shows the total in its middle when the
+series share a unit; a negative value counts against it, so the middle
+matches a sensor that adds the same parts up.
 
 ### `ignore_brief`
 
@@ -176,6 +207,8 @@ than 15 seconds and would be dropped.
 - A line with more points than the chart has pixels (a day of an ungrouped
   power sensor) is drawn from a subset that keeps its shape, peaks and gaps
   (ECharts' LTTB sampling). The tooltip shows the points drawn.
+- **Pie and donut slices are labelled with their share** (`84%`), not their
+  value, and a donut has the total in its middle.
 - No zoom toolbar, no visual editor yet.
 
 ## Development

@@ -254,7 +254,7 @@ const HANDLED = [
     "show.legend_value", "show.extremas", "show.header_color_threshold", "fill_raw",
     "color_threshold", "color_threshold[].value", "color_threshold[].color",
   ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
-  "stacked", "apex_config.chart.type", "apex_config.colors",
+  "chart_type", "stacked", "apex_config.chart.type", "apex_config.colors",
   "apex_config.dataLabels", "apex_config.dataLabels.enabled",
   "apex_config.stroke", "apex_config.stroke.width", "apex_config.stroke.curve", "apex_config.stroke.show",
   "apex_config.plotOptions", "apex_config.plotOptions.bar",
@@ -392,11 +392,25 @@ function lastValue(points) {
   return null;
 }
 
+// chart_type: what the card draws. A type it does not know draws as lines.
+const CHART_TYPES = ["line", "pie", "donut"];
+function chartType(config) {
+  const t = config.chart_type || "line";
+  return CHART_TYPES.includes(t) ? t : "line";
+}
+
+// A slice's size. A pie can't draw a negative share, and a zero or
+// unavailable value is no slice: those get size 0 (they stay in the legend,
+// with their value).
+function pieSize(v) {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 const HELPERS = {
   parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
   mergeTail, toNumber, statisticsPoints, makeTransform, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
-  axisConfigs, alignForStack, escapeHtml, uniqueNames,
+  axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize,
 };
 
 // ---------------------------------------------------------------- the card
@@ -421,6 +435,8 @@ if (typeof customElements === "undefined") {
       this._series = config.series.map((s) => mergeSeries(config.all_series_config, s));
       this._series.forEach((s) => { s._tf = makeTransform(s.transform); });
       this._ignored = ignoredKeys(config);
+      this._kind = chartType(config);
+      if (config.chart_type && config.chart_type !== this._kind) this._ignored.push(`chart_type: ${config.chart_type}`);
       this._data = this._raw = this._window = this._fetchedTo = null;
       this._seen = [];
       this._gen = (this._gen || 0) + 1;   // a fetch started before this is discarded
@@ -763,6 +779,87 @@ if (typeof customElements === "undefined") {
       }
     }
 
+    // How many rows the legend wraps to (ECharts doesn't say; ~6.6 px a character).
+    _legendRows(labels, width) {
+      let rows = 0, x = width;
+      for (const label of labels) {
+        const w = label.length * 6.6 + 34;
+        if (x + w > width - 16) { rows++; x = 0; }
+        x += w;
+      }
+      return rows;
+    }
+
+    // chart_type pie or donut: one slice per series, sized by its current
+    // value (as the header shows it). A donut has the total in its middle.
+    _pieOption(text, width) {
+      const apex = this._config.apex_config || {};
+      const css = getComputedStyle(this);
+      const card = css.getPropertyValue("--ha-card-background").trim()
+        || css.getPropertyValue("--card-background-color").trim() || "#fff";
+      const shown = this._series.map((s, i) => i)
+        .filter((i) => !(this._series[i].show && this._series[i].show.in_chart === false));
+      const names = uniqueNames(shown.map((i) => this._name(this._series[i])));
+      const slices = shown.map((i, k) => {
+        const v = this._current(i);
+        return { i, name: names[k], v, value: pieSize(v) };
+      });
+      const drawn = slices.reduce((a, x) => a + x.value, 0);
+      // the middle shows the real total: negative parts count against it
+      const total = slices.reduce((a, x) => a + (Number.isFinite(x.v) ? x.v : 0), 0);
+      const byName = Object.fromEntries(slices.map((x) => [x.name, x]));
+      const pct = (v) => (drawn ? `${formatNumber((v / drawn) * 100, 0)}%` : "");
+      const legendCfg = apex.legend;
+      const legend = legendCfg && legendCfg.show !== undefined ? legendCfg.show : true;
+      const legendText = (name) => {
+        const x = byName[name], s = this._series[x.i];
+        return s.show && s.show.legend_value === false ? name : `${name}: ${this._fmt(s, x.v)}`;
+      };
+      const rows = legend ? this._legendRows(slices.map((x) => legendText(x.name)), width) : 0;
+      const height = this._plot.clientHeight || this._height();
+      const room = height - rows * 22 - 12;   // above the legend
+      const r = Math.max(Math.min(room, width - 32) / 2, 24);
+      const cy = 6 + room / 2;
+      const donut = this._kind === "donut";
+      // The total, if the series share a unit; formatted as the first one.
+      const first = slices.length ? this._series[slices[0].i] : null;
+      const oneUnit = first && slices.every((x) => this._unit(this._series[x.i]) === this._unit(first));
+      const graphic = donut && oneUnit ? [{
+        type: "text", left: "center", top: cy - 11, silent: true,
+        style: { text: this._fmt(first, slices.some((x) => Number.isFinite(x.v)) ? total : null),
+          fill: text, fontSize: 20, fontWeight: 500, align: "center" },
+      }] : [];
+      return {
+        animation: false,
+        textStyle: { color: text },
+        legend: { show: legend, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
+          itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText },
+        tooltip: {
+          trigger: "item",
+          formatter: (p) => {
+            const x = byName[p.name], s = this._series[x.i];
+            return `${p.marker}${escapeHtml(p.name)}: <b>${escapeHtml(this._fmt(s, x.v))}</b> (${pct(x.value)})`;
+          },
+        },
+        graphic,
+        series: [{
+          type: "pie",
+          radius: donut ? [r * 0.6, r] : [0, r],
+          center: [width / 2, cy],
+          startAngle: 90,
+          emphasis: { scale: false },
+          stillShowZeroSum: false,   // nothing above zero: no slices, not equal ones
+          // Percent inside each slice big enough to hold it.
+          minShowLabelAngle: 14,
+          label: { show: true, position: "inside", color: "#fff", fontSize: 12, fontWeight: 500,
+            formatter: (p) => pct(p.value) },
+          labelLine: { show: false },
+          itemStyle: { borderColor: card, borderWidth: 1 },
+          data: slices.map((x) => ({ name: x.name, value: x.value, itemStyle: { color: this._color(x.i) } })),
+        }],
+      };
+    }
+
     async _draw() {
       if (!this._data || !this._plot || this._idle()) return;
       const echarts = await loadEcharts();
@@ -777,6 +874,11 @@ if (typeof customElements === "undefined") {
       const apex = cfg.apex_config || {};
       const width = this._plot.clientWidth || 400;
       const span = this._window.end - this._window.start;
+      if (this._kind !== "line") {
+        this._chart.setOption(this._pieOption(text, width), { notMerge: true });
+        this._renderHeader();
+        return;
+      }
 
       // ---- y axes
       const ycfg = axisConfigs(cfg);
@@ -902,15 +1004,7 @@ if (typeof customElements === "undefined") {
         const i = index[name], s = this._series[i];
         return s.show && s.show.legend_value === false ? name : `${name}: ${this._fmt(s, this._current(i))}`;
       };
-      let rows = 0;
-      if (legend) {
-        let x = width;
-        for (const s of series) {
-          const w = legendText(s.name).length * 6.6 + 34;
-          if (x + w > width - 16) { rows++; x = 0; }
-          x += w;
-        }
-      }
+      const rows = legend ? this._legendRows(series.map((s) => legendText(s.name)), width) : 0;
 
       // ---- x axis and tooltip time formats
       const xl = (apex.xaxis && apex.xaxis.labels) || {};

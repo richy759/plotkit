@@ -183,3 +183,11 @@ test("mergeTail: a rolling window drops what has scrolled off", () => {
   // a window that moved past everything old (since = start): a full fetch
   assert.deepEqual(H.mergeTail(old, [[100, 9], [110, 8]], 100, 100), [[100, 9], [110, 8]]);
 });
+
+test("chartType and pieSize", () => {
+  assert.equal(H.chartType({}), "line");
+  assert.equal(H.chartType({ chart_type: "donut" }), "donut");
+  assert.equal(H.chartType({ chart_type: "radialBar" }), "line");
+  // zero, negative and unavailable values draw no slice
+  assert.deepEqual([6.49, 0, -0.2, null, NaN, "1"].map(H.pieSize), [6.49, 0, 0, 0, 0, 0]);
+});
