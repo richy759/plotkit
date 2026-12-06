@@ -456,7 +456,15 @@ if (typeof customElements === "undefined") {
 
     connectedCallback() {
       this._startTimer();
-      this._ro = new ResizeObserver(() => { if (this._chart) this._draw(); });
+      // A size change resizes the chart even while it counts as unseen: a
+      // card moved between columns gets its ResizeObserver callback before
+      // its IntersectionObserver one, and a skipped resize could leave the
+      // chart at the width it was first drawn at.
+      this._ro = new ResizeObserver(() => {
+        if (!this._chart || !this._plot.clientWidth) return;
+        this._chart.resize();
+        this._draw();
+      });
       if (this._plot) this._ro.observe(this._plot);
       // Nothing is fetched, followed or drawn while the chart can't be seen:
       // the page is hidden (another browser tab, the phone app in the
