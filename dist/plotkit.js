@@ -185,6 +185,29 @@ function historyPoints(rows, value = toNumber) {
   });
 }
 
+// A refresh fetches only the history since the last one (less a margin for
+// states the recorder had not yet written). Keep the points from before
+// `since`, then add the fetched ones: the first fetched row is the state at
+// `since`, so the line carries on unbroken. That row is not a change: when
+// it repeats the state already held it is dropped, or each refresh would add
+// one more point (and an extra value in an avg bucket). Points at or after
+// `since` (the live states added between fetches, the "now" point) are
+// replaced. Points before `start` (a rolling window has moved on) are
+// dropped, the last of them kept as the state at `start`, as a full fetch
+// would give it.
+function mergeTail(old, fresh, since, start) {
+  const out = old.filter((p) => p[0] < since);
+  fresh.forEach(([t, v], k) => {
+    if (k === 0 && t <= since && out.length && out[out.length - 1][1] === v) return;
+    out.push([Math.max(t, since), v]);
+  });
+  let k = -1;
+  while (k + 1 < out.length && out[k + 1][0] <= start) k++;
+  if (k > 0) out.splice(0, k);
+  if (k >= 0 && out[0][0] < start) out[0] = [start, out[0][1]];
+  return out;
+}
+
 // recorder/statistics_during_period -> [[ms, number]], placed like
 // apexcharts-card's statistics.align (start | middle | end; default middle).
 function statisticsPoints(rows, type, align) {
@@ -371,7 +394,7 @@ function lastValue(points) {
 
 const HELPERS = {
   parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
-  toNumber, statisticsPoints, makeTransform, mergeSeries, ignoredKeys, formatTime,
+  mergeTail, toNumber, statisticsPoints, makeTransform, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames,
 };
@@ -384,6 +407,11 @@ if (typeof customElements === "undefined") {
   let echartsPromise = null;
   const loadEcharts = () =>
     (echartsPromise ||= import(new URL("./echarts.esm.min.js", import.meta.url).href));
+  // A refresh fetches the history from this long before the last fetch, for
+  // states the recorder had not yet written then (see mergeTail).
+  const TAIL_MARGIN_MS = 120e3;
+  // and the whole window again this often, in case anything was missed.
+  const FULL_EVERY_MS = 6 * 3600e3;
 
   class PlotkitCard extends HTMLElement {
     setConfig(config) {
@@ -393,7 +421,7 @@ if (typeof customElements === "undefined") {
       this._series = config.series.map((s) => mergeSeries(config.all_series_config, s));
       this._series.forEach((s) => { s._tf = makeTransform(s.transform); });
       this._ignored = ignoredKeys(config);
-      this._data = this._raw = this._window = null;
+      this._data = this._raw = this._window = this._fetchedTo = null;
       this._seen = [];
       this._gen = (this._gen || 0) + 1;   // a fetch started before this is discarded
       this._build();
@@ -406,7 +434,18 @@ if (typeof customElements === "undefined") {
       this._hass = hass;
       if (first) { if (this.isConnected) this._refresh(); }
       else this._live();
-      if (!this._data) this._renderHeader();   // after that, each draw renders it with the legend
+      // Before the first fetch the header shows the live states; after it,
+      // each draw renders it with the legend. Not while it can't be seen.
+      if (!this._data && !this._idle()) this._renderHeader();
+      // A theme change (light/dark) changes the CSS colours the chart was
+      // drawn with. Home Assistant applies the theme after updating hass, so
+      // redraw a moment later.
+      if (!first && this._chart && (hass.themes !== this._themes || hass.selectedTheme !== this._selTheme)) {
+        clearTimeout(this._themeSoon);
+        this._themeSoon = setTimeout(() => this._draw(), 300);
+      }
+      this._themes = hass.themes;
+      this._selTheme = hass.selectedTheme;
     }
 
     _startTimer() {
@@ -417,14 +456,36 @@ if (typeof customElements === "undefined") {
 
     connectedCallback() {
       this._startTimer();
-      this._ro = new ResizeObserver(() => { if (this._chart) { this._chart.resize(); this._draw(); } });
+      this._ro = new ResizeObserver(() => { if (this._chart) this._draw(); });
       if (this._plot) this._ro.observe(this._plot);
+      // Nothing is fetched, followed or drawn while the chart can't be seen:
+      // the page is hidden (another browser tab, the phone app in the
+      // background) or the chart is off screen (further down a long view,
+      // a closed popup or tab). It starts as off screen until the
+      // IntersectionObserver says otherwise, so a chart further down does
+      // not fetch on page load. Coming into view (a screen ahead, by the
+      // margin), one refresh catches up.
+      this._onVisible ||= () => { if (!this._idle()) this._refresh(); };
+      document.addEventListener("visibilitychange", this._onVisible);
+      if (typeof IntersectionObserver === "undefined") this._onScreen = true;
+      else {
+        this._io ||= new IntersectionObserver((entries) => {
+          const was = this._onScreen;
+          this._onScreen = entries[entries.length - 1].isIntersecting;
+          if (this._onScreen && !was) this._onVisible();
+        }, { rootMargin: "100% 0px" });
+        if (this._plot) this._io.observe(this._plot);
+      }
       if (this._hass) this._refresh();
     }
 
     disconnectedCallback() {
       clearInterval(this._timer);
       clearTimeout(this._drawSoon);
+      clearTimeout(this._themeSoon);
+      document.removeEventListener("visibilitychange", this._onVisible);
+      if (this._io) this._io.disconnect();
+      this._onScreen = false;
       this._drawSoon = null;
       if (this._ro) this._ro.disconnect();
       if (this._chart) { this._chart.dispose(); this._chart = null; }
@@ -482,6 +543,11 @@ if (typeof customElements === "undefined") {
       this._foot.textContent = showIgnored ? `Plotkit ${VERSION} · not drawn: ${this._ignored.join(", ")}` : "";
       if (this._chart) { this._chart.dispose(); this._chart = null; }
       if (this._ro) this._ro.observe(this._plot);
+      if (this._io) { this._io.disconnect(); this._io.observe(this._plot); }
+    }
+
+    _idle() {
+      return document.hidden || !this._onScreen;
     }
 
     // A state (string from history, number from statistics) as plotted:
@@ -572,7 +638,7 @@ if (typeof customElements === "undefined") {
     // A state change between refreshes: add it to the raw points and regroup,
     // as apexcharts-card does, so the chart and header follow live.
     _live() {
-      if (!this._raw || !this._window || !this._data) return;
+      if (!this._raw || !this._window || !this._data || this._idle()) return;
       const now = Date.now();
       const sp = this._config.span || {};
       if (!sp.start && !sp.end) {
@@ -580,7 +646,9 @@ if (typeof customElements === "undefined") {
         const w = chartWindow(this._config, now);
         if (w.end >= now) this._window = w;
       }
-      if (now >= this._window.end) return;   // a fixed window that has ended: the next refresh moves it
+      // A rolling window ends at now: still open. A fixed window that has
+      // ended: the next refresh moves it.
+      if (now > this._window.end) return;
       let changed = false;
       this._series.forEach((s, i) => {
         if (s.statistics) return;
@@ -593,25 +661,42 @@ if (typeof customElements === "undefined") {
         this._data[i] = this._group(i, now);
         changed = true;
       });
-      if (changed && !this._drawSoon) {
-        this._drawSoon = setTimeout(() => { this._drawSoon = null; this._draw(); }, 2000);
+      if (!changed) return;
+      this._renderHeader();   // the header follows every change
+      // The chart moves on by a pixel every span / width: redraw no more
+      // often than that, between 2 and 10 s (the legend's values wait too).
+      if (!this._drawSoon) {
+        const perPixel = (this._window.end - this._window.start) / (this._plot.clientWidth || 400);
+        this._drawSoon = setTimeout(() => { this._drawSoon = null; this._draw(); },
+          Math.min(Math.max(perPixel, 2000), 10000));
       }
     }
 
     async _refresh() {
-      if (!this._hass || !this._config) return;
+      if (!this._hass || !this._config || this._idle()) return;
       if (this._busy) { this._again = true; return; }
       this._busy = true;
       const gen = this._gen;
       try {
         const now = Date.now();
         const { start, end } = chartWindow(this._config, now);
+        const to = Math.min(end, now);
+        // After the first fetch, only the history since the last one, while
+        // the window stays put or rolls forward. A window that has moved on
+        // to a new day gets `since` = its start: nothing old is kept but the
+        // state at the start, and the fetched start state replaces that when
+        // they differ, so it is a full fetch. Statistics are always fetched
+        // whole.
+        const prev = this._window;
+        const tail = !!(this._raw && prev && this._fetchedTo !== null && start >= prev.start
+          && now - this._fullAt < FULL_EVERY_MS);
+        const since = tail ? Math.max(start, this._fetchedTo - TAIL_MARGIN_MS) : start;
         const iso = (ms) => new Date(ms).toISOString();
         const plain = this._series.filter((s) => !s.statistics).map((s) => s.entity);
         const hist = plain.length
           ? await this._hass.callWS({
               type: "history/history_during_period",
-              start_time: iso(start), end_time: iso(Math.min(end, now)),
+              start_time: iso(since), end_time: iso(to),
               entity_ids: [...new Set(plain)], minimal_response: true,
               no_attributes: true, significant_changes_only: false,
             })
@@ -632,7 +717,10 @@ if (typeof customElements === "undefined") {
           });
         }
         if (gen !== this._gen) return;   // the config changed while fetching
+        const old = this._raw;
         this._window = { start, end };
+        this._fetchedTo = to;
+        if (!tail) this._fullAt = now;
         this._seen = [];
         this._raw = this._series.map((s, i) => {
           if (s.statistics) {
@@ -640,9 +728,10 @@ if (typeof customElements === "undefined") {
             return statisticsPoints(q.result[s.entity], q.type, s.statistics.align)
               .map(([t, v]) => [t, v === null ? null : this._value(s, v)]);
           }
-          const pts = historyPoints(hist[s.entity], (raw) => this._value(s, raw));
+          const fresh = historyPoints(hist[s.entity], (raw) => this._value(s, raw));
+          const pts = tail ? mergeTail(old[i], fresh, since, start) : fresh;
           const st = this._hass.states[s.entity];
-          if (end > now) {   // the live state belongs only in a window that is still open
+          if (end >= now) {   // the live state belongs only in a window still open (a rolling one ends at now)
             if (st) {
               pts.push([now, this._value(s, st.state)]);
               this._seen[i] = st.last_updated;
@@ -667,9 +756,11 @@ if (typeof customElements === "undefined") {
     }
 
     async _draw() {
-      if (!this._data || !this._plot) return;
+      if (!this._data || !this._plot || this._idle()) return;
       const echarts = await loadEcharts();
       if (!this._chart) this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
+      else if (this._chart.getWidth() !== this._plot.clientWidth
+        || this._chart.getHeight() !== this._plot.clientHeight) this._chart.resize();
       const css = getComputedStyle(this);
       const text = css.getPropertyValue("--primary-text-color").trim() || "#212121";
       const sub = css.getPropertyValue("--secondary-text-color").trim() || "#727272";
@@ -764,6 +855,10 @@ if (typeof customElements === "undefined") {
           : typeof stroke.width === "number" ? stroke.width : 5;
         return Object.assign(base, {
           type: "line", showSymbol: false, connectNulls: false,
+          // More points than pixels (a day of an ungrouped power sensor is
+          // tens of thousands): draw a subset that keeps the line's shape,
+          // peaks and gaps. ECharts only samples when points outnumber pixels.
+          sampling: "lttb",
           smooth: curve === "smooth" || curve === "monotoneCubic" ? 0.3 : false,
           smoothMonotone: "x",
           step: curve === "stepline" ? "end" : false,

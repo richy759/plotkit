@@ -82,7 +82,7 @@ otherwise.
 | `header.show`, `header.title`, `header.show_states`, `header.colorize_states` | The header shows each series' last plotted value. |
 | `graph_span` | Durations like `24h`, `30d`, `1month`, `1y`. Units: `ms`, `s`, `min`/`m`, `h`, `d`, `w`, `month`/`mo`, `y`. |
 | `span.start`, `span.end`, `span.offset` | `minute`, `hour`, `day`, `week` (Monday), `month`, `year`. |
-| `update_interval` | How often history is fetched again. Default `5min`; state changes are added live in between. |
+| `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
 | `stacked` | Stacks series that share a y axis. |
 | `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. |
 | `all_series_config` | Defaults for every series. |
@@ -165,6 +165,17 @@ than 15 seconds and would be dropped.
   axis's gridlines.
 - Stacked series hold their last value between their own updates, so two
   sensors that update at different moments stack smoothly.
+- **A chart that can't be seen does nothing**: on a hidden page (another
+  browser tab, the app in the background) or off screen (further down a
+  long view, a closed popup), it fetches, follows and draws nothing. Coming
+  into view, one fetch catches it up, so a chart further down a long view
+  fills in as it scrolls into sight.
+- **Live changes redraw at most once per pixel the chart moves** (between 2
+  and 10 seconds); the header follows every change, the legend's values the
+  redraw.
+- A line with more points than the chart has pixels (a day of an ungrouped
+  power sensor) is drawn from a subset that keeps its shape, peaks and gaps
+  (ECharts' LTTB sampling). The tooltip shows the points drawn.
 - No zoom toolbar, no visual editor yet.
 
 ## Development

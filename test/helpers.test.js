@@ -156,3 +156,30 @@ test("escapeHtml and uniqueNames", () => {
   assert.equal(H.escapeHtml(`<b>"Tom's" & co</b>`), "&lt;b&gt;&quot;Tom&#39;s&quot; &amp; co&lt;/b&gt;");
   assert.deepEqual(H.uniqueNames(["Power", "Power", "Solar", "Power"]), ["Power", "Power (2)", "Solar", "Power (3)"]);
 });
+
+test("mergeTail: keeps the old points, replaces the tail", () => {
+  // old: two recorded states, a live state at 70 and the "now" point at 90
+  const old = [[0, 1], [40, 2], [70, 3], [90, 3]];
+  // fetched from since=50: the state at 50 (stamped 50), then a change at 70
+  assert.deepEqual(H.mergeTail(old, [[50, 2], [70, 3], [95, 4]], 50, 0),
+    [[0, 1], [40, 2], [70, 3], [95, 4]]);
+  // the start-state row only repeats the held state: no extra point
+  assert.deepEqual(H.mergeTail(old, [[50, 2]], 50, 0), [[0, 1], [40, 2]]);
+  assert.deepEqual(H.mergeTail(old, [[30, 2], [60, 5]], 50, 0), [[0, 1], [40, 2], [60, 5]]);
+  // a start state that differs (a change missed) is kept, moved to since
+  assert.deepEqual(H.mergeTail(old, [[30, 7]], 50, 0), [[0, 1], [40, 2], [50, 7]]);
+  // a gap is held too
+  assert.deepEqual(H.mergeTail([[0, null]], [[50, null], [60, 1]], 50, 0), [[0, null], [60, 1]]);
+  // nothing fetched (no such entity any more): the old points before since
+  assert.deepEqual(H.mergeTail(old, [], 50, 0), [[0, 1], [40, 2]]);
+});
+
+test("mergeTail: a rolling window drops what has scrolled off", () => {
+  const old = [[0, 1], [10, 2], [20, 3], [30, 4]];
+  // start moved to 15: the state at 15 is 2
+  assert.deepEqual(H.mergeTail(old, [[25, 5]], 25, 15), [[15, 2], [20, 3], [25, 5]]);
+  // start exactly on a point: kept as it is
+  assert.deepEqual(H.mergeTail(old, [[25, 5]], 25, 20), [[20, 3], [25, 5]]);
+  // a window that moved past everything old (since = start): a full fetch
+  assert.deepEqual(H.mergeTail(old, [[100, 9], [110, 8]], 100, 100), [[100, 9], [110, 8]]);
+});
