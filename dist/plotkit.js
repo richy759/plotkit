@@ -112,14 +112,15 @@ const AGG = {
 // often writes the old period's figure again a few milliseconds after the
 // boundary, before the reset lands. Anything this close after the window
 // start counts as the state the window starts from, so it is not drawn as a
-// spike at the start of the chart.
+// spike at the start of the chart. A series can set its own (start_settle),
+// for a sensor that resets later than that.
 const START_SETTLE_MS = 2000;
 
 // points: [[ms, number|null]] sorted by time. Buckets start at `start`
 // (as apexcharts-card does: the span start sets the grid) and each plots one
 // value at the bucket start. An empty bucket holds the last state seen
 // (fill: last), stops at `now`, and a null (unavailable) leaves a gap.
-function groupBy(points, start, end, now, durationMs, func, fill) {
+function groupBy(points, start, end, now, durationMs, func, fill, settleMs = START_SETTLE_MS) {
   const agg = AGG[func];
   if (!agg) throw new Error(`unsupported group_by func: ${func}`);
   if (!(durationMs > 0)) throw new Error("group_by.duration must be more than 0");
@@ -129,7 +130,7 @@ function groupBy(points, start, end, now, durationMs, func, fill) {
   // only carried forward: it belongs to the time before the window (last
   // month's total, on a month chart), so it must not be averaged or maxed
   // into the first bucket.
-  while (i < points.length && points[i][0] <= start + START_SETTLE_MS) held = points[i++][1];
+  while (i < points.length && points[i][0] <= start + settleMs) held = points[i++][1];
   for (let t = start; t < end && t <= now; t += durationMs) {
     const vals = [];
     let sawNull = false;
@@ -150,9 +151,9 @@ function groupBy(points, start, end, now, durationMs, func, fill) {
 // START_SETTLE_MS after the start becomes one point at the start, holding
 // the last of those values. Without it a daily total's line rises straight
 // up to yesterday's figure at 00:00.
-function settleStart(points, start) {
+function settleStart(points, start, settleMs = START_SETTLE_MS) {
   let k = 0;
-  while (k < points.length && points[k][0] <= start + START_SETTLE_MS) k++;
+  while (k < points.length && points[k][0] <= start + settleMs) k++;
   if (k === 0) return points;
   return [[start, points[k - 1][1]], ...points.slice(k)];
 }
@@ -263,6 +264,7 @@ const HANDLED = [
     "group_by", "group_by.duration", "group_by.func", "group_by.fill",
     "statistics", "statistics.type", "statistics.period", "statistics.align",
     "transform", "unit", "float_precision", "yaxis_id", "show", "show.in_header", "show.in_chart", "ignore_brief",
+    "start_settle",
     "show.legend_value", "show.extremas", "show.header_color_threshold", "fill_raw",
     "color_threshold", "color_threshold[].value", "color_threshold[].color",
   ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
@@ -683,9 +685,10 @@ if (typeof customElements === "undefined") {
       if (!s.statistics && s.ignore_brief) pts = dropBrief(pts, parseDuration(s.ignore_brief));
       if (s.statistics) return pts;
       const g = s.group_by || {};
-      if (!g.duration || !g.func || g.func === "raw") return settleStart(pts, this._window.start);
+      const settle = s.start_settle !== undefined ? parseDuration(s.start_settle) : START_SETTLE_MS;
+      if (!g.duration || !g.func || g.func === "raw") return settleStart(pts, this._window.start, settle);
       return groupBy(pts, this._window.start, this._window.end, now,
-        parseDuration(g.duration), g.func, g.fill || "last");
+        parseDuration(g.duration), g.func, g.fill || "last", settle);
     }
 
     // A state change between refreshes: add it to the raw points and regroup,

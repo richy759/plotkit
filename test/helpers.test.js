@@ -205,3 +205,11 @@ test("formatNumber: fixed keeps trailing zeros", () => {
   assert.equal(H.formatNumber(4, 2, true), "4.00");
   assert.equal(H.formatNumber(-2000, 0, true), "-2,000");
 });
+
+test("start_settle: a reset later than 2 s is still the starting state", () => {
+  // last month's total, reset 10 s into the month
+  const pts = [[0, 107.47], [10e3, 0], [3600e3, 1.2]];
+  assert.deepEqual(H.settleStart(pts, 0), [[0, 107.47], [10e3, 0], [3600e3, 1.2]]);
+  assert.deepEqual(H.settleStart(pts, 0, 60e3), [[0, 0], [3600e3, 1.2]]);
+  assert.deepEqual(H.groupBy(pts, 0, 7200e3, 1e12, 3600e3, "max", "last", 60e3), [[0, 0], [3600e3, 1.2]]);
+});

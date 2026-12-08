@@ -106,6 +106,7 @@ otherwise.
 | `show.legend_value`, `show.extremas`, `show.header_color_threshold` | |
 | `color_threshold[]` | `value` and `color`. No `experimental` flag needed. |
 | `ignore_brief` | Plotkit only, see below. |
+| `start_settle` | Plotkit only, see [No spike at the start](#differences-from-apexcharts-card). Default `2s`. |
 
 ### apex_config
 
@@ -184,7 +185,9 @@ than 15 seconds and would be dropped.
 - **No spike at the start of a daily or monthly chart.** A total that resets
   at midnight usually writes the old figure again a few milliseconds after
   midnight. Plotkit takes anything in the first 2 seconds of the window as
-  the starting state.
+  the starting state. A sensor that resets later than that can set
+  `start_settle` (a duration such as `30s`) on its series, or in
+  `all_series_config`.
 - **The options you write are drawn.** apexcharts-card 2.2 ignores
   `stacked: true` on area charts, needs an experimental flag for
   `color_threshold`, ignores `apex_config.colors`, and ignores
