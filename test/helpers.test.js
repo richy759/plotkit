@@ -101,8 +101,8 @@ test("makeTransform and mergeSeries", () => {
 test("ignoredKeys lists what is not drawn", () => {
   assert.deepEqual(H.ignoredKeys({
     type: "custom:plotkit-card", series: [{ entity: "sensor.a", invert: true }],
-    apex_config: { fill: { type: "gradient" }, chart: { height: 200 } },
-  }), ["series[].invert", "apex_config.fill"]);
+    apex_config: { fill: { type: "pattern", pattern: { style: "lines" } }, chart: { height: 200 } },
+  }), ["series[].invert", "apex_config.fill.pattern"]);
   assert.deepEqual(H.ignoredKeys({ series: [{ entity: "sensor.a", ignore_brief: "15s", show: { in_chart: false } }] }), []);
 });
 
@@ -212,4 +212,23 @@ test("start_settle: a reset later than 2 s is still the starting state", () => {
   assert.deepEqual(H.settleStart(pts, 0), [[0, 107.47], [10e3, 0], [3600e3, 1.2]]);
   assert.deepEqual(H.settleStart(pts, 0, 60e3), [[0, 0], [3600e3, 1.2]]);
   assert.deepEqual(H.groupBy(pts, 0, 7200e3, 1e12, 3600e3, "max", "last", 60e3), [[0, 0], [3600e3, 1.2]]);
+});
+
+test("withAlpha and gradientFill", () => {
+  assert.equal(H.withAlpha("#ff9800", 0.5), "rgba(255, 152, 0, 0.5)");
+  assert.equal(H.withAlpha("#f90", 0.5), "rgba(255, 153, 0, 0.5)");
+  assert.equal(H.withAlpha("rgb(3, 169, 244)", 0.05), "rgba(3, 169, 244, 0.05)");
+  assert.equal(H.withAlpha("rgba(3, 169, 244, 0.9)", 0.4), "rgba(3, 169, 244, 0.4)");
+  assert.equal(H.withAlpha("orange", 0.4), "orange");
+  assert.equal(H.gradientFill(undefined, "#000"), null);
+  assert.equal(H.gradientFill({ type: "solid" }, "#000"), null);
+  assert.deepEqual(H.gradientFill({ type: "gradient", gradient: { opacityFrom: 0.5, opacityTo: 0.05 } }, "#000").colorStops,
+    [{ offset: 0, color: "rgba(0, 0, 0, 0.5)" }, { offset: 1, color: "rgba(0, 0, 0, 0.05)" }]);
+});
+
+test("axisConfigs: title colour from either place", () => {
+  const [a] = H.axisConfigs({ yaxis: [{ apex_config: { title: { text: "W", style: { color: "#f00" } } } }] });
+  assert.equal(a.titleColor, "#f00");
+  const [b] = H.axisConfigs({ apex_config: { yaxis: [{ title: { text: "V", style: { color: "#0f0" } } }] } });
+  assert.equal(b.titleColor, "#0f0");
 });

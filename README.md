@@ -85,7 +85,7 @@ otherwise.
 | `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
 | `chart_type` | `line` (the default: lines, areas and columns), `pie` or `donut`; see [Pie and donut](#pie-and-donut). Other types draw as lines and are listed as not drawn. |
 | `stacked` | Stacks series that share a y axis. |
-| `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`. `decimals` labels the axis with exactly that many places, and is how many its series show (legend, header, tooltip) unless they set `float_precision`. |
+| `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`, `apex_config.title.style.color`. `decimals` labels the axis with exactly that many places, and is how many its series show (legend, header, tooltip) unless they set `float_precision`. |
 | `all_series_config` | Defaults for every series. |
 | `entities` | Stands in for `series`, as in apexcharts-card. This is how [auto-entities](https://github.com/thomasloven/lovelace-auto-entities) fills a chart with the sensors it matched; an entry may be a bare entity id. |
 | `show_ignored` | Plotkit only. `false` hides the "not drawn" line. |
@@ -120,16 +120,19 @@ Only these parts of `apex_config` are read:
 - `xaxis.labels.format`, `xaxis.labels.show`, `xaxis.labels.datetimeFormatter.day`
 - `tooltip.x.format`
 - `annotations.yaxis[]`: `y`, `borderColor`, `strokeDashArray`, `label.text`, `label.style`
+- `fill.type: gradient` with `fill.gradient.opacityFrom` / `opacityTo`: areas and
+  columns fade from top to bottom (`shadeIntensity` and `stops` are not used)
 - `yaxis` (an object for every axis, or a list by position): `min`, `max`,
-  `decimalsInFloat`, `opposite`, `title.text`
+  `decimalsInFloat`, `opposite`, `title.text`, `title.style.color`
 
 Accepted but with no effect: `fill_raw`, `apex_config.dataLabels`,
 `apex_config.chart.toolbar`, `apex_config.stroke.show`,
 `apex_config.xaxis.type`, `apex_config.yaxis.forceNiceScale`.
 
-Not drawn (listed at the foot of the card): gradient fills
-(`apex_config.fill`), formatter functions (`EVAL:` in tooltips and axis
-labels), axis title styles, and anything else not named above.
+Not drawn (listed at the foot of the card): pattern and image fills,
+formatter functions (`EVAL:` in tooltips and axis
+labels), axis title styles other than the colour, and anything else not named
+above.
 
 ### Pie and donut
 

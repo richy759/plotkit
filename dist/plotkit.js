@@ -269,6 +269,10 @@ const HANDLED = [
     "color_threshold", "color_threshold[].value", "color_threshold[].color",
   ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
   "chart_type", "stacked", "apex_config.chart.type", "apex_config.colors",
+  "apex_config.fill", "apex_config.fill.type", "apex_config.fill.gradient",
+  "apex_config.fill.gradient.opacityFrom", "apex_config.fill.gradient.opacityTo",
+  "apex_config.fill.gradient.shadeIntensity", "apex_config.fill.gradient.stops",
+  "yaxis[].apex_config.title.style", "yaxis[].apex_config.title.style.color",
   "apex_config.dataLabels", "apex_config.dataLabels.enabled",
   "apex_config.stroke", "apex_config.stroke.width", "apex_config.stroke.curve", "apex_config.stroke.show",
   "apex_config.plotOptions", "apex_config.plotOptions.bar",
@@ -279,7 +283,8 @@ const HANDLED = [
   "apex_config.annotations", "apex_config.annotations.yaxis",
   ...["y", "borderColor", "strokeDashArray", "label", "label.text", "label.borderColor",
     "label.style", "label.style.*"].map((k) => `apex_config.annotations.yaxis[].${k}`),
-  ...["", ".min", ".max", ".decimalsInFloat", ".forceNiceScale", ".opposite", ".title", ".title.text"]
+  ...["", ".min", ".max", ".decimalsInFloat", ".forceNiceScale", ".opposite", ".title", ".title.text",
+    ".title.style", ".title.style.color"]
     .flatMap((k) => [`apex_config.yaxis${k}`, `apex_config.yaxis[]${k}`]),
 ];
 
@@ -364,6 +369,8 @@ function axisConfigs(config) {
       opposite: pick(y.opposite, a.opposite) || false,
       title: pick(y.apex_config && y.apex_config.title && y.apex_config.title.text,
         a.title && a.title.text),
+      titleColor: pick(y.apex_config && y.apex_config.title && y.apex_config.title.style
+        && y.apex_config.title.style.color, a.title && a.title.style && a.title.style.color),
     };
   });
 }
@@ -381,6 +388,32 @@ function alignForStack(seriesData) {
       return [t, last];
     });
   });
+}
+
+// A colour with an alpha, for gradient fills: #rgb, #rrggbb, rgb() or rgba().
+// Anything else (a colour name) comes back unchanged.
+function withAlpha(color, a) {
+  let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color);
+  let rgb;
+  if (m) {
+    const h = m[1].length === 3 ? m[1].replace(/./g, "$&$&") : m[1];
+    rgb = [0, 2, 4].map((k) => parseInt(h.slice(k, k + 2), 16));
+  } else if ((m = /^rgba?\(([^)]+)\)$/i.exec(color))) {
+    rgb = m[1].split(/[ ,/]+/).slice(0, 3).map(Number);
+  } else return color;
+  return `rgba(${rgb.join(", ")}, ${a})`;
+}
+
+// apex_config.fill type gradient: a vertical fade from opacityFrom (top) to
+// opacityTo (bottom), as ECharts draws it. shadeIntensity and stops are not
+// used. Returns null without a gradient fill.
+function gradientFill(fill, color) {
+  if (!fill || fill.type !== "gradient") return null;
+  const g = fill.gradient || {};
+  const from = g.opacityFrom !== undefined ? g.opacityFrom : 1;
+  const to = g.opacityTo !== undefined ? g.opacityTo : 1;
+  return { type: "linear", x: 0, y: 0, x2: 0, y2: 1,
+    colorStops: [{ offset: 0, color: withAlpha(color, from) }, { offset: 1, color: withAlpha(color, to) }] };
 }
 
 // Text for the HTML tooltip.
@@ -425,7 +458,7 @@ const HELPERS = {
   parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
   mergeTail, toNumber, statisticsPoints, makeTransform, withSeries, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
-  axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize,
+  axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize, withAlpha, gradientFill,
 };
 
 // ---------------------------------------------------------------- the card
@@ -468,6 +501,8 @@ if (typeof customElements === "undefined") {
       this._ignored = ignoredKeys(config);
       this._kind = chartType(config);
       if (config.chart_type && config.chart_type !== this._kind) this._ignored.push(`chart_type: ${config.chart_type}`);
+      const fill = config.apex_config && config.apex_config.fill;
+      if (fill && fill.type && !["gradient", "solid"].includes(fill.type)) this._ignored.push(`apex_config.fill.type: ${fill.type}`);
       this._data = this._raw = this._window = this._fetchedTo = null;
       this._seen = [];
       this._gen = (this._gen || 0) + 1;   // a fetch started before this is discarded
@@ -934,7 +969,7 @@ if (typeof customElements === "undefined") {
         min: soft(y.min, (r, n) => Math.min(r.min, n)),
         max: soft(y.max, (r, n) => Math.max(r.max, n)),
         name: y.title || "", nameLocation: "middle", nameGap: 46,
-        nameTextStyle: { color: sub },
+        nameTextStyle: { color: y.titleColor || sub },
         axisLabel: {
           color: sub,
           formatter: y.decimals !== undefined ? (v) => formatNumber(v, y.decimals, true) : undefined,
@@ -990,6 +1025,7 @@ if (typeof customElements === "undefined") {
             barMaxWidth: bar.columnWidth ? undefined : 28,
             barGap: "10%",
             itemStyle: Object.assign({}, base.itemStyle, {
+              color: gradientFill(apex.fill, color) || color,
               opacity: s.opacity !== undefined ? s.opacity : 1,
               borderRadius: bar.borderRadius ? [bar.borderRadius, bar.borderRadius, 0, 0] : 0,
             }),
@@ -1008,7 +1044,9 @@ if (typeof customElements === "undefined") {
           smoothMonotone: "x",
           step: curve === "stepline" ? "end" : false,
           lineStyle: { width: lw, opacity: s.opacity !== undefined ? s.opacity : 1 },
-          areaStyle: kind === "area" ? { opacity: s.opacity !== undefined ? s.opacity * 0.5 : 0.25 } : undefined,
+          areaStyle: kind !== "area" ? undefined : gradientFill(apex.fill, color)
+            ? { color: gradientFill(apex.fill, color), opacity: s.opacity !== undefined ? s.opacity : 1 }
+            : { opacity: s.opacity !== undefined ? s.opacity * 0.5 : 0.25 },
         });
       });
 
