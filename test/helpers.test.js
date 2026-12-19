@@ -324,3 +324,42 @@ test("alignAxes: a second axis set to 0-100 gets round steps", () => {
 test("ignoredKeys: stroke.dashArray is drawn", () => {
   assert.deepEqual(H.ignoredKeys({ apex_config: { stroke: { dashArray: [0, 5] } } }), []);
 });
+
+test("labelModes: which series are labelled", () => {
+  // nothing asked for
+  assert.deepEqual(H.labelModes([undefined, undefined], undefined), [null, null]);
+  // show.datalabels on a series: only that one
+  assert.deepEqual(H.labelModes([true, undefined], {}), ["value", null]);
+  assert.deepEqual(H.labelModes([undefined, "total"], {}), [null, "total"]);
+  // "percent" is for pies: a value elsewhere
+  assert.deepEqual(H.labelModes(["percent"], {}), ["value"]);
+  // apex_config.dataLabels.enabled: true with no series chosen labels all
+  assert.deepEqual(H.labelModes([undefined, undefined], { enabled: true }), ["value", "value"]);
+  // ... and enabled: false turns off what the series ask for
+  assert.deepEqual(H.labelModes([true, true], { enabled: false }), [null, null]);
+  // enabledOnSeries picks by index
+  assert.deepEqual(H.labelModes([undefined, undefined, "total"], { enabled: true, enabledOnSeries: [0, 2] }),
+    ["value", null, "total"]);
+});
+
+test("percentStack: shares of the stack", () => {
+  const data = [[[1, 30], [2, 0]], [[1, 10], [2, 0]], [[1, 50], [2, 80]]];
+  const { data: out, axes } = H.percentStack(data, [0, 0, 1], [true, true, true]);
+  assert.deepEqual([...axes], [0]);   // axis 1 holds one series: left as it is
+  assert.deepEqual(out, [[[1, 75], [2, 0]], [[1, 25], [2, 0]], [[1, 50], [2, 80]]]);
+  // a series the legend hides counts in no total
+  const three = [[[1, 20]], [[1, 20]], [[1, 60]]];
+  assert.deepEqual(H.percentStack(three, [0, 0, 0], [true, false, true]).data.map((d) => d[0][1]), [25, 25, 75]);
+  // negatives count by size
+  assert.deepEqual(H.percentStack([[[1, -25]], [[1, 75]]], [0, 0], [true, true]).data, [[[1, -25]], [[1, 75]]]);
+  // two shown on an axis, then one: no longer drawn in percent
+  assert.deepEqual([...H.percentStack(three, [0, 0, 1], [true, false, true]).axes], []);
+});
+
+test("ignoredKeys: data labels and stackType are drawn", () => {
+  assert.deepEqual(H.ignoredKeys({
+    series: [{ entity: "sensor.a", show: { datalabels: "total" } }],
+    apex_config: { chart: { stackType: "100%" },
+      dataLabels: { enabled: true, enabledOnSeries: [0], offsetY: -4, style: { fontSize: "11px" }, background: { enabled: false } } },
+  }), []);
+});

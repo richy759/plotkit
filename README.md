@@ -84,7 +84,7 @@ otherwise.
 | `span.start`, `span.end`, `span.offset` | `minute`, `hour`, `day`, `week` (Monday), `month`, `year`. |
 | `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
 | `chart_type` | `line` (the default: lines, areas and columns), `pie` or `donut`; see [Pie and donut](#pie-and-donut). Other types draw as lines and are listed as not drawn. |
-| `stacked` | Stacks series that share a y axis. |
+| `stacked` | Stacks series that share a y axis. With `apex_config.chart.stackType: 100%`, as shares of the stack. |
 | `yaxis[]` | `id`, `min`, `max` (a number, or `~n` for a soft limit), `decimals`, `opposite`, `apex_config.title.text`, `apex_config.title.style.color`. `decimals` labels the axis with exactly that many places, and is how many its series show (legend, header, tooltip) unless they set `float_precision`. |
 | `all_series_config` | Defaults for every series. |
 | `entities` | Stands in for `series`, as in apexcharts-card. This is how [auto-entities](https://github.com/thomasloven/lovelace-auto-entities) fills a chart with the sensors it matched; an entry may be a bare entity id. |
@@ -104,6 +104,7 @@ otherwise.
 | `show.in_header` | `true`, `false` or `raw` (the live state rather than the last plotted value). |
 | `show.in_chart` | `false` shows the series in the header only. |
 | `show.legend_value`, `show.extremas`, `show.header_color_threshold` | |
+| `show.datalabels` | `true` labels each point with its value (no unit, the series' precision); `total` with the stack's total when `stacked`. On a pie or donut: `true` the value, `false` no label; left out, the share. See [Data labels](#data-labels). |
 | `color_threshold[]` | `value` and `color`. No `experimental` flag needed. |
 | `ignore_brief` | Plotkit only, see below. |
 | `start_settle` | Plotkit only, see [No spike at the start](#differences-from-apexcharts-card). Default `2s`. |
@@ -113,6 +114,12 @@ otherwise.
 Only these parts of `apex_config` are read:
 
 - `chart.height`, `chart.type` (default series type)
+- `chart.stackType: 100%` with `stacked: true`: each stacked series is drawn
+  as its share of the stack, on an axis from 0 to 100 %; the tooltip gives the
+  value and its share. Lines and areas as well as columns, on each axis that
+  holds two or more series (a lone series beside them stays as it is).
+- `dataLabels.enabled`, `.enabledOnSeries`, `.offsetY`, `.style.fontSize`,
+  `.background.enabled`; see [Data labels](#data-labels)
 - `colors`
 - `legend.show`
 - `stroke.width`, `stroke.curve`
@@ -130,7 +137,7 @@ Only these parts of `apex_config` are read:
 - `yaxis` (an object for every axis, or a list by position): `min`, `max`,
   `decimalsInFloat`, `opposite`, `title.text`, `title.style.color`
 
-Accepted but with no effect: `fill_raw`, `apex_config.dataLabels`,
+Accepted but with no effect: `fill_raw`,
 `apex_config.chart.toolbar`, `apex_config.stroke.show`,
 `apex_config.xaxis.type`, `apex_config.yaxis.forceNiceScale`.
 
@@ -168,6 +175,29 @@ A slice whose value is zero, negative or unavailable is not drawn, but stays
 in the legend with its value. A donut shows the total in its middle when the
 series share a unit; a negative value counts against it, so the middle
 matches a sensor that adds the same parts up.
+
+### Data labels
+
+```yaml
+series:
+  - entity: sensor.solar_energy_today
+    type: column
+    group_by:
+      duration: 1d
+      func: max
+    show:
+      datalabels: true
+```
+
+A series with `show.datalabels` is labelled; `apex_config.dataLabels.enabled`
+overrides that (`true` with no series chosen labels every series, `false`
+none), and `enabledOnSeries` picks series by their place in the chart (from
+0), as in apexcharts-card.
+
+Labels that would overlap are dropped. A line's labels sit above its points
+on a chip of its colour (`background.enabled: false` for plain text). A
+column's label sits past its end, below a negative one; in a stack, in the
+middle of its part, where it fits, and a `total` label on top.
 
 ### `ignore_brief`
 
@@ -227,7 +257,12 @@ than 15 seconds and would be dropped.
   power sensor) is drawn from a subset that keeps its shape, peaks and gaps
   (ECharts' LTTB sampling). The tooltip shows the points drawn.
 - **Pie and donut slices are labelled with their share** (`84%`), not their
-  value, and a donut has the total in its middle.
+  value, unless the series sets `show.datalabels: true`, and a donut has the
+  total in its middle.
+- **Column labels sit past the column's end**, not inside its top, and
+  overlapping labels are dropped.
+- **Each chart has a text description for screen readers**: its title, time
+  span and each series' value.
 - **A series shows its axis's `decimals`** when it sets no
   `float_precision`; apexcharts-card shows 1 place whatever the axis says.
 - **A long legend makes the card taller** rather than squeezing the plot:

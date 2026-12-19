@@ -264,16 +264,18 @@ const HANDLED = [
     "group_by", "group_by.duration", "group_by.func", "group_by.fill",
     "statistics", "statistics.type", "statistics.period", "statistics.align",
     "transform", "unit", "float_precision", "yaxis_id", "show", "show.in_header", "show.in_chart", "ignore_brief",
-    "start_settle",
+    "start_settle", "show.datalabels",
     "show.legend_value", "show.extremas", "show.header_color_threshold", "fill_raw",
     "color_threshold", "color_threshold[].value", "color_threshold[].color",
   ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
-  "chart_type", "stacked", "apex_config.chart.type", "apex_config.colors",
+  "chart_type", "stacked", "apex_config.chart.type", "apex_config.chart.stackType", "apex_config.colors",
   "apex_config.fill", "apex_config.fill.type", "apex_config.fill.gradient",
   "apex_config.fill.gradient.opacityFrom", "apex_config.fill.gradient.opacityTo",
   "apex_config.fill.gradient.shadeIntensity", "apex_config.fill.gradient.stops",
   "yaxis[].apex_config.title.style", "yaxis[].apex_config.title.style.color",
-  "apex_config.dataLabels", "apex_config.dataLabels.enabled",
+  "apex_config.dataLabels", "apex_config.dataLabels.enabled", "apex_config.dataLabels.enabledOnSeries",
+  "apex_config.dataLabels.offsetY", "apex_config.dataLabels.style", "apex_config.dataLabels.style.fontSize",
+  "apex_config.dataLabels.background", "apex_config.dataLabels.background.enabled",
   "apex_config.stroke", "apex_config.stroke.width", "apex_config.stroke.curve", "apex_config.stroke.show",
   "apex_config.stroke.dashArray",
   "apex_config.plotOptions", "apex_config.plotOptions.bar",
@@ -537,6 +539,42 @@ function alignAxes(axes) {
   return best ? best.fits : null;
 }
 
+// Which series get data labels, and what they show. As in apexcharts-card:
+// each series' show.datalabels (true, or "total" for its stack's total),
+// overridden by apex_config.dataLabels.enabled and .enabledOnSeries
+// (indexes of the series drawn). enabled: true with no series chosen
+// labels them all. flags: show.datalabels of each series drawn. Returns
+// per series: null, "value" or "total".
+function labelModes(flags, dl) {
+  dl = dl || {};
+  const any = flags.some(Boolean);
+  if (!(dl.enabled !== undefined ? dl.enabled : any)) return flags.map(() => null);
+  const list = Array.isArray(dl.enabledOnSeries) && dl.enabledOnSeries.length ? dl.enabledOnSeries : null;
+  return flags.map((f, k) => (list ? list.includes(k) : !any || f)
+    ? (f === "total" ? "total" : "value") : null);
+}
+
+// apex_config.chart.stackType "100%": each stacked value as its share of
+// the stack at that x (the sum of the values' sizes), on each axis with two
+// or more series shown. data: the series' points on shared timestamps
+// (alignForStack); axis: each series' axis; on: false for a series the
+// legend hides, which counts in no total. Returns the data, and the set of
+// axes drawn in percent.
+function percentStack(data, axis, on) {
+  const count = new Map();
+  axis.forEach((a, k) => { if (on[k]) count.set(a, (count.get(a) || 0) + 1); });
+  const axes = new Set([...count].filter(([, n]) => n >= 2).map(([a]) => a));
+  const totals = new Map([...axes].map((a) => [a, (data[0] || []).map((p, i) =>
+    data.reduce((t, d, k) => t + (on[k] && axis[k] === a && Number.isFinite(d[i][1]) ? Math.abs(d[i][1]) : 0), 0))]));
+  return {
+    data: data.map((d, k) => !axes.has(axis[k]) ? d : d.map((p, i) => {
+      const t = totals.get(axis[k])[i];
+      return [p[0], t && Number.isFinite(p[1]) ? round12((p[1] / t) * 100) : 0];
+    })),
+    axes,
+  };
+}
+
 // A colour with an alpha, for gradient fills: #rgb, #rrggbb, rgb() or rgba().
 // Anything else (a colour name) comes back unchanged.
 function withAlpha(color, a) {
@@ -606,7 +644,7 @@ const HELPERS = {
   mergeTail, toNumber, statisticsPoints, makeTransform, withSeries, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize, withAlpha, gradientFill,
-  dashPattern, seriesDash, axisExtents, alignAxes,
+  dashPattern, seriesDash, axisExtents, alignAxes, labelModes, percentStack,
 };
 
 // ---------------------------------------------------------------- the card
@@ -1044,6 +1082,18 @@ if (typeof customElements === "undefined") {
         style: { text: this._fmt(first, slices.some((x) => Number.isFinite(x.v)) ? total : null),
           fill: text, fontSize: 20, fontWeight: 500, align: "center" },
       }] : [];
+      // Slice labels: the share (of the slices shown), unless the series'
+      // show.datalabels is true (its value) or false (none), as in
+      // apexcharts-card; apex_config.dataLabels.enabled: false, none at all.
+      const dlOff = apex.dataLabels && apex.dataLabels.enabled === false;
+      const share = (p) => `${formatNumber(p.percent, 0)}%`;
+      const sliceLabel = (x) => {
+        const f = this._series[x.i].show && this._series[x.i].show.datalabels;
+        return dlOff || f === false ? { show: false }
+          : f === true ? { formatter: () => this._num(this._series[x.i], x.v) } : {};
+      };
+      this._describe(`${this._kind} chart`, slices.map((x) =>
+        `${x.name}: ${this._fmt(this._series[x.i], x.v)}${x.value ? ` (${pct(x.value)})` : ""}`));
       return {
         animation: false,
         textStyle: { color: text },
@@ -1053,7 +1103,7 @@ if (typeof customElements === "undefined") {
           trigger: "item",
           formatter: (p) => {
             const x = byName[p.name], s = this._series[x.i];
-            return `${p.marker}${escapeHtml(p.name)}: <b>${escapeHtml(this._fmt(s, x.v))}</b> (${pct(x.value)})`;
+            return `${p.marker}${escapeHtml(p.name)}: <b>${escapeHtml(this._fmt(s, x.v))}</b> (${share(p)})`;
           },
         },
         graphic,
@@ -1067,10 +1117,11 @@ if (typeof customElements === "undefined") {
           // Percent inside each slice big enough to hold it.
           minShowLabelAngle: 14,
           label: { show: true, position: "inside", color: "#fff", fontSize: 12, fontWeight: 500,
-            formatter: (p) => pct(p.value) },
+            formatter: share },
           labelLine: { show: false },
           itemStyle: { borderColor: card, borderWidth: 1 },
-          data: slices.map((x) => ({ name: x.name, value: x.value, itemStyle: { color: this._color(x.i) } })),
+          data: slices.map((x) => ({ name: x.name, value: x.value, itemStyle: { color: this._color(x.i) },
+            label: sliceLabel(x) })),
         }],
       };
     }
@@ -1080,9 +1131,9 @@ if (typeof customElements === "undefined") {
       const echarts = await loadEcharts();
       if (!this._chart) {
         this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
-        // Zero-aligned axes are fitted to the series shown: refit when one
+        // Fitted axes and 100 % shares follow the series shown: redraw when one
         // is hidden or shown.
-        this._chart.on("legendselectchanged", () => { if (this._aligned) this._draw(); });
+        this._chart.on("legendselectchanged", () => { if (this._refit) this._draw(); });
       } else if (this._chart.getWidth() !== this._plot.clientWidth
         || this._chart.getHeight() !== this._plot.clientHeight) this._chart.resize();
       const css = getComputedStyle(this);
@@ -1148,11 +1199,50 @@ if (typeof customElements === "undefined") {
       const columns = shown.filter((i) => (this._series[i].type || defaultKind) === "column").length || 1;
       let data = shown.map((i) => this._data[i]);
       if (cfg.stacked) data = alignForStack(data);
+      const on = names.map((n) => selected[n] !== false);
+      const axisOf = shown.map((i) => axisIndex(this._series[i]));
+
+      // ---- stackType 100%: stacked series drawn as shares of their stack,
+      // on axes from 0 to 100 % (-100 % with negatives). `real` keeps the
+      // values for the tooltip and the labels.
+      const real = data;
+      const percent = !!(cfg.stacked && apex.chart && apex.chart.stackType === "100%");
+      let pctAxes = new Set();
+      if (percent) ({ data, axes: pctAxes } = percentStack(data, axisOf, on));
+      const pctLimits = new Map([...pctAxes].map((a) => [a,
+        { min: data.some((d, k) => axisOf[k] === a && d.some((p) => p[1] < 0)) ? -100 : 0, max: 100 }]));
+      for (const [a, lim] of pctLimits) {
+        Object.assign(axes[a], lim, { minInterval: undefined,
+          axisLabel: Object.assign({}, axes[a].axisLabel, { formatter: (v) => `${formatNumber(v, 0)}%` }) });
+      }
+      const pctText = (v) => `${formatNumber(v, 0)}%`;
+      // Stacked series share their timestamps: a point's place in `real`.
+      const at = new Map(cfg.stacked && real.length ? real[0].map((p, n) => [p[0], n]) : []);
+      const realValue = (k, t, v) => pctAxes.has(axisOf[k]) && at.has(t) ? real[k][at.get(t)][1] : v;
+
+      // ---- data labels (show.datalabels, apex_config.dataLabels). Overlapping
+      // labels are dropped. Lines get apexcharts' coloured chip; columns are
+      // labelled past their end, or in the middle when stacked.
+      const dl = apex.dataLabels || {};
+      const modes = labelModes(shown.map((i) => this._series[i].show && this._series[i].show.datalabels), dl);
+      const dlStyle = { fontSize: (dl.style && parseFloat(dl.style.fontSize)) || 12, fontWeight: 600,
+        offset: [0, Number(dl.offsetY) || 0] };
+      const chip = !(dl.background && dl.background.enabled === false);
+      const stackTotal = (a, t) => real.reduce((sum, d, k) =>
+        sum + (on[k] && axisOf[k] === a && Number.isFinite(d[at.get(t)][1]) ? d[at.get(t)][1] : 0), 0);
+      const labelText = (k, s, p) => {
+        const [t, v] = p.value;
+        if (v === null || v === undefined) return "";
+        if (modes[k] === "total" && cfg.stacked && at.has(t)) return this._num(s, stackTotal(axisOf[k], t));
+        return pctAxes.has(axisOf[k]) ? pctText(v) : this._num(s, v);
+      };
+
       const visualMap = [];
       const series = shown.map((i, k) => {
         const s = this._series[i];
         const kind = s.type || defaultKind;
         const color = this._color(i);
+        const mode = modes[k];
         const base = {
           name: names[k], data: data[k], yAxisIndex: axisIndex(s),
           itemStyle: { color },
@@ -1170,7 +1260,10 @@ if (typeof customElements === "undefined") {
         }
         const ext = s.show && s.show.extremas;
         if (ext) {
-          const fmt = (p) => this._num(s, Array.isArray(p.value) ? p.value[1] : p.value);
+          const fmt = (p) => {
+            const v = Array.isArray(p.value) ? p.value[1] : p.value;
+            return pctAxes.has(axisOf[k]) ? pctText(v) : this._num(s, v);
+          };
           base.markPoint = {
             symbol: "circle", symbolSize: 6, silent: true,
             label: { show: true, position: "top", color: text, fontSize: 11, formatter: fmt },
@@ -1178,6 +1271,18 @@ if (typeof customElements === "undefined") {
           };
         }
         if (kind === "column") {
+          if (mode) {
+            // Past the column's end (below a negative one); in the middle of
+            // a stacked one, where the next would cover it, but its total
+            // goes past the end.
+            const end = !cfg.stacked || mode === "total";
+            base.label = Object.assign({ show: true, position: end ? "top" : "inside",
+              color: end ? text : "#fff", formatter: (p) => labelText(k, s, p) }, dlStyle);
+            // In the middle: only where it fits (apexcharts' hideOverflowingLabels).
+            base.labelLayout = end ? { hideOverlap: true } : (p) => ({ hideOverlap: true,
+              fontSize: p.labelRect.width > p.rect.width || p.labelRect.height > p.rect.height ? 0 : undefined });
+            if (end) base.data = data[k].map((p) => p[1] < 0 ? { value: p, label: { position: "bottom" } } : p);
+          }
           return Object.assign(base, {
             type: "bar",
             barWidth: bar.columnWidth ? `${parseFloat(bar.columnWidth) / columns}%` : undefined,
@@ -1193,8 +1298,15 @@ if (typeof customElements === "undefined") {
         const curve = s.curve || stroke.curve || "smooth";
         const lw = s.stroke_width !== undefined ? s.stroke_width
           : typeof stroke.width === "number" ? stroke.width : 5;
+        if (mode) {
+          // ECharts labels a line's symbols: show them, too small to see.
+          base.label = Object.assign({ show: true, position: "top", distance: 6,
+            color: chip ? "#fff" : color, backgroundColor: chip ? color : undefined,
+            borderRadius: 2, padding: chip ? [2, 4] : 0, formatter: (p) => labelText(k, s, p) }, dlStyle);
+          base.labelLayout = { hideOverlap: true };
+        }
         return Object.assign(base, {
-          type: "line", showSymbol: false, connectNulls: false,
+          type: "line", showSymbol: !!mode, symbolSize: mode ? 0.1 : undefined, connectNulls: false,
           // More points than pixels (a day of an ungrouped power sensor is
           // tens of thousands): draw a subset that keeps the line's shape,
           // peaks and gaps. ECharts only samples when points outnumber pixels.
@@ -1213,9 +1325,11 @@ if (typeof customElements === "undefined") {
       // ---- shared gridlines where alignTicks won't do (see alignAxes):
       // zero at the same height, round steps on a 0-100 axis; fitted to the
       // series the legend shows
-      const ext = axisExtents(series.filter((x) => selected[x.name] !== false)
-        .map((x) => ({ axis: x.yAxisIndex, data: x.data })), axes.length, !!cfg.stacked);
-      const fit = alignAxes(ycfg.map((y, k) => {
+      const ext = axisExtents(data.map((d, k) => ({ axis: axisOf[k], data: d })).filter((x, k) => on[k]),
+        axes.length, !!cfg.stacked);
+      // A 100 % axis counts as set to its limits, labelled in whole percent.
+      const ylim = ycfg.map((y, k) => pctLimits.has(k) ? Object.assign({}, y, pctLimits.get(k), { decimals: 0 }) : y);
+      const fit = alignAxes(ylim.map((y, k) => {
         let [lo, hi] = ext[k] || [null, null];
         const sMin = soft(y.min, (r, n) => n), sMax = soft(y.max, (r, n) => n);
         if (typeof sMin === "function") lo = lo === null ? sMin() : Math.min(lo, sMin());
@@ -1223,10 +1337,11 @@ if (typeof customElements === "undefined") {
         return { lo, hi, decimals: y.decimals,
           min: typeof y.min === "number" ? y.min : undefined, max: typeof y.max === "number" ? y.max : undefined };
       }));
-      this._aligned = !!fit;
+      // Fitted axes and shares follow what the legend shows: redraw on a toggle.
+      this._refit = !!fit || percent;
       (fit || []).forEach((z, k) => {
         if (!z) return;
-        const y = ycfg[k];
+        const y = ylim[k], unit = pctLimits.has(k) ? "%" : "";
         // Nothing labelled outside the axis's own min and max (a 0-100 %
         // axis extended below 0 to line up).
         const out = (v) => (typeof y.min === "number" && v < y.min - 1e-9 * Math.abs(z.interval))
@@ -1238,7 +1353,7 @@ if (typeof customElements === "undefined") {
         Object.assign(axes[k], {
           min: z.min, max: z.max, interval: z.interval, alignTicks: false,
           axisLabel: Object.assign({}, axes[k].axisLabel, {
-            formatter: (v) => out(v) ? "" : formatNumber(v, places, y.decimals !== undefined),
+            formatter: (v) => out(v) ? "" : formatNumber(v, places, y.decimals !== undefined && !unit) + unit,
           }),
         });
       });
@@ -1304,9 +1419,11 @@ if (typeof customElements === "undefined") {
           formatter: (items) => {
             if (!items.length) return "";
             return [formatTime(items[0].axisValue, tfmt), ...items.map((it) => {
-              const s = this._series[shown[it.seriesIndex]];
-              const v = Array.isArray(it.value) ? it.value[1] : it.value;
-              return `${it.marker}${escapeHtml(it.seriesName)}: <b>${escapeHtml(this._fmt(s, v))}</b>`;
+              const k = it.seriesIndex, s = this._series[shown[k]];
+              const [t, v] = Array.isArray(it.value) ? it.value : [null, it.value];
+              // a 100 % stack: the value, then its share
+              const share = pctAxes.has(axisOf[k]) ? ` (${pctText(v)})` : "";
+              return `${it.marker}${escapeHtml(it.seriesName)}: <b>${escapeHtml(this._fmt(s, realValue(k, t, v)))}</b>${share}`;
             })].join("<br>");
           },
         },
@@ -1319,7 +1436,22 @@ if (typeof customElements === "undefined") {
         yAxis: axes,
         series,
       }, { notMerge: true });
+      this._describe(`chart from ${formatTime(this._window.start, tfmt)} to ${
+        formatTime(Math.min(this._window.end, Date.now()), tfmt)}`,
+        series.filter((x, k) => on[k]).map((x) => {
+          const i = index[x.name];
+          return `${x.name}: ${this._fmt(this._series[i], this._current(i))}`;
+        }));
       this._renderHeader();
+    }
+
+    // What the chart shows, for screen readers: the canvas has no text.
+    // "Battery: chart from Fri 12:00 to Sat 12:00. Power: -1,799 W; Charge: 66 %."
+    _describe(what, items) {
+      const title = (this._config.header || {}).title;
+      const text = `${title ? `${title}: ` : ""}${what}.${items.length ? ` ${items.join("; ")}.` : ""}`;
+      this._plot.setAttribute("role", "img");
+      this._plot.setAttribute("aria-label", text.charAt(0).toUpperCase() + text.slice(1));
     }
   }
 
