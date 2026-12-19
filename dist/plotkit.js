@@ -221,6 +221,32 @@ function statisticsPoints(rows, type, align) {
   });
 }
 
+// data_generator, as in apexcharts-card: an async function body given
+// (entity, start, end, hass, moment, variables) that returns the series'
+// points, in place of its history. start and end are Dates (the chart's
+// window); moment is not provided here, variables is {}.
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+function makeGenerator(body) {
+  if (!body) return null;
+  return new AsyncFunction("entity", "start", "end", "hass", "moment", "variables", `"use strict";\n${body}`);
+}
+
+// What a data_generator returned, as [[ms, number|null]] in time order:
+// [x, y] or {x, y} points, x a number (ms), a Date or a date string, y a
+// number or a numeric string. Points without a readable time are dropped;
+// nothing returned is no points.
+function generatedPoints(result) {
+  if (result === null || result === undefined) return [];
+  if (!Array.isArray(result)) throw new Error("data_generator must return a list of [time, value] points");
+  const out = [];
+  for (const p of result) {
+    const [x, y] = Array.isArray(p) ? p : p && typeof p === "object" ? [p.x, p.y] : [];
+    const t = typeof x === "number" ? x : x instanceof Date ? x.getTime() : typeof x === "string" ? Date.parse(x) : NaN;
+    if (Number.isFinite(t)) out.push([t, toNumber(y)]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
 function makeTransform(body) {
   if (!body) return null;
   // apexcharts-card's signature: (x, hass, entity), body returns the value.
@@ -264,7 +290,7 @@ const HANDLED = [
     "group_by", "group_by.duration", "group_by.func", "group_by.fill",
     "statistics", "statistics.type", "statistics.period", "statistics.align",
     "transform", "unit", "float_precision", "yaxis_id", "show", "show.in_header", "show.in_chart", "ignore_brief",
-    "start_settle", "show.datalabels",
+    "start_settle", "show.datalabels", "data_generator",
     "show.legend_value", "show.extremas", "show.header_color_threshold", "fill_raw",
     "color_threshold", "color_threshold[].value", "color_threshold[].color",
   ].flatMap((k) => [`series[].${k}`, `all_series_config.${k}`]),
@@ -641,7 +667,7 @@ function pieSize(v) {
 
 const HELPERS = {
   parseDuration, startOf, addUnit, chartWindow, groupBy, settleStart, dropBrief, historyPoints,
-  mergeTail, toNumber, statisticsPoints, makeTransform, withSeries, mergeSeries, ignoredKeys, formatTime,
+  mergeTail, toNumber, statisticsPoints, makeTransform, makeGenerator, generatedPoints, withSeries, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize, withAlpha, gradientFill,
   dashPattern, seriesDash, axisExtents, alignAxes, labelModes, percentStack,
@@ -675,7 +701,12 @@ if (typeof customElements === "undefined") {
         throw new Error("plotkit: series is required");
       this._config = config;
       this._series = config.series.map((s) => mergeSeries(config.all_series_config, s));
-      this._series.forEach((s) => { s._tf = makeTransform(s.transform); });
+      this._series.forEach((s) => {
+        s._tf = makeTransform(s.transform);
+        try { s._dg = makeGenerator(s.data_generator); } catch (e) {
+          throw new Error(`plotkit: ${s.name || s.entity}: data_generator: ${e.message}`);
+        }
+      });
       // A series without float_precision shows its values with its y axis's
       // decimals, so the legend, header and tooltip agree with the axis.
       const ycfg = axisConfigs(config);
@@ -782,6 +813,19 @@ if (typeof customElements === "undefined") {
       return Math.ceil(this._height() / 50) + 1;
     }
 
+    // Sections views: the full width of a section by default, half at the
+    // least. Its height follows the chart (apex_config.chart.height) unless
+    // the card is given rows (grid_options.rows, the resize handle), when
+    // the chart fills them.
+    getGridOptions() {
+      return { columns: 12, min_columns: 6, min_rows: 4 };
+    }
+
+    _fixedHeight() {
+      const g = this._config && this._config.grid_options;
+      return !!g && typeof g.rows === "number" && g.rows > 0;
+    }
+
     _height() {
       const c = this._config && this._config.apex_config && this._config.apex_config.chart;
       return (c && parseFloat(c.height)) || 280;
@@ -789,8 +833,11 @@ if (typeof customElements === "undefined") {
 
     _build() {
       const header = this._config.header || {};
+      const fixed = this._fixedHeight();
+      this.style.display = fixed ? "block" : "";
+      this.style.height = fixed ? "100%" : "";
       this.innerHTML = `
-        <ha-card>
+        <ha-card${fixed ? ' class="pk-fill"' : ""}>
           <style>
             .pk-head { padding: 12px 16px 0; }
             .pk-title { font-size: 16px; font-weight: 500; color: var(--primary-text-color); }
@@ -799,6 +846,8 @@ if (typeof customElements === "undefined") {
             .pk-state b small { font-size: 13px; font-weight: 400; margin-left: 1px; }
             .pk-state span { font-size: 12px; color: var(--secondary-text-color); display: block; }
             .pk-plot { width: 100%; }
+            .pk-fill { height: 100%; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; }
+            .pk-fill .pk-plot { flex: 1 1 0; min-height: 0; }
             .pk-foot { padding: 0 16px 8px; font-size: 11px; color: var(--secondary-text-color); }
             .pk-err { padding: 8px 16px; color: var(--error-color, #db4437); font-size: 13px; }
           </style>
@@ -806,7 +855,7 @@ if (typeof customElements === "undefined") {
             <div class="pk-title"></div>
             <div class="pk-states"></div>
           </div>
-          <div class="pk-plot" style="height:${this._height()}px"></div>
+          <div class="pk-plot"${fixed ? "" : ` style="height:${this._height()}px"`}></div>
           <div class="pk-err" hidden></div>
           <div class="pk-foot"></div>
         </ha-card>`;
@@ -903,6 +952,13 @@ if (typeof customElements === "undefined") {
     _group(i, now) {
       const s = this._series[i];
       let pts = this._raw[i];
+      if (s._dg) {
+        // Generated points can lie ahead of now (a forecast): group them all.
+        const g = s.group_by || {};
+        if (!g.duration || !g.func || g.func === "raw") return pts;
+        return groupBy(pts, this._window.start, this._window.end, Infinity,
+          parseDuration(g.duration), g.func, g.fill || "last", 0);
+      }
       if (!s.statistics && s.ignore_brief) pts = dropBrief(pts, parseDuration(s.ignore_brief));
       if (s.statistics) return pts;
       const g = s.group_by || {};
@@ -927,25 +983,56 @@ if (typeof customElements === "undefined") {
       // ended: the next refresh moves it.
       if (now > this._window.end) return;
       let changed = false;
+      const regen = [];
       this._series.forEach((s, i) => {
         if (s.statistics) return;
         const st = this._hass.states[s.entity];
         if (!st || st.last_updated === this._seen[i]) return;
         this._seen[i] = st.last_updated;
+        if (s._dg) { regen.push(i); return; }   // its entity changed: generate again
         const raw = this._raw[i];
         const t = Math.max(Math.min(Date.parse(st.last_updated), now), raw.length ? raw[raw.length - 1][0] : 0);
         raw.push([t, this._value(s, st.state)]);
         this._data[i] = this._group(i, now);
         changed = true;
       });
+      if (regen.length) this._regenerate(regen);
       if (!changed) return;
       this._renderHeader();   // the header follows every change
-      // The chart moves on by a pixel every span / width: redraw no more
-      // often than that, between 2 and 10 s (the legend's values wait too).
-      if (!this._drawSoon) {
-        const perPixel = (this._window.end - this._window.start) / (this._plot.clientWidth || 400);
-        this._drawSoon = setTimeout(() => { this._drawSoon = null; this._draw(); },
-          Math.min(Math.max(perPixel, 2000), 10000));
+      this._drawLater();
+    }
+
+    // The chart moves on by a pixel every span / width: redraw no more
+    // often than that, between 2 and 10 s (the legend's values wait too).
+    _drawLater() {
+      if (this._drawSoon) return;
+      const perPixel = (this._window.end - this._window.start) / (this._plot.clientWidth || 400);
+      this._drawSoon = setTimeout(() => { this._drawSoon = null; this._draw(); },
+        Math.min(Math.max(perPixel, 2000), 10000));
+    }
+
+    // Run a series' data_generator over the chart's window.
+    async _generate(i, start, end) {
+      const s = this._series[i];
+      try {
+        return generatedPoints(await s._dg(this._hass.states[s.entity], new Date(start), new Date(end),
+          this._hass, undefined, {}));
+      } catch (e) {
+        throw new Error(`${this._name(s)}: data_generator: ${e.message || e}`);
+      }
+    }
+
+    async _regenerate(list) {
+      const gen = this._gen, { start, end } = this._window;
+      try {
+        const pts = await Promise.all(list.map((i) => this._generate(i, start, end)));
+        if (gen !== this._gen || !this._raw) return;
+        list.forEach((i, n) => { this._raw[i] = pts[n]; this._data[i] = this._group(i, Date.now()); });
+        this._renderHeader();
+        this._drawLater();
+      } catch (e) {
+        this._err.hidden = false;
+        this._err.textContent = `plotkit: ${e.message || e}`;
       }
     }
 
@@ -969,7 +1056,7 @@ if (typeof customElements === "undefined") {
           && now - this._fullAt < FULL_EVERY_MS);
         const since = tail ? Math.max(start, this._fetchedTo - TAIL_MARGIN_MS) : start;
         const iso = (ms) => new Date(ms).toISOString();
-        const plain = this._series.filter((s) => !s.statistics).map((s) => s.entity);
+        const plain = this._series.filter((s) => !s.statistics && !s._dg).map((s) => s.entity);
         const hist = plain.length
           ? await this._hass.callWS({
               type: "history/history_during_period",
@@ -979,7 +1066,7 @@ if (typeof customElements === "undefined") {
             })
           : {};
         const stats = {};
-        for (const s of this._series.filter((x) => x.statistics)) {
+        for (const s of this._series.filter((x) => x.statistics && !x._dg)) {
           const period = s.statistics.period || "hour";
           const type = s.statistics.type || "mean";
           const key = `${period}|${type}`;
@@ -993,6 +1080,9 @@ if (typeof customElements === "undefined") {
             statistic_ids: [...q.ids], period: q.period, types: [q.type],
           });
         }
+        // data_generator series: no history, their points from the generator
+        const generated = {};
+        for (const [i, s] of this._series.entries()) if (s._dg) generated[i] = await this._generate(i, start, end);
         if (gen !== this._gen) return;   // the config changed while fetching
         const old = this._raw;
         this._window = { start, end };
@@ -1000,6 +1090,11 @@ if (typeof customElements === "undefined") {
         if (!tail) this._fullAt = now;
         this._seen = [];
         this._raw = this._series.map((s, i) => {
+          if (s._dg) {
+            const st = this._hass.states[s.entity];
+            this._seen[i] = st && st.last_updated;
+            return generated[i];
+          }
           if (s.statistics) {
             const q = stats[`${s.statistics.period || "hour"}|${s.statistics.type || "mean"}`];
             return statisticsPoints(q.result[s.entity], q.type, s.statistics.align)
@@ -1392,8 +1487,9 @@ if (typeof customElements === "undefined") {
       // below the plot rather than squeezing it: the card grows past its set
       // height when the plot would be left less than MIN_PLOT_PX.
       const xRoom = ((apex.xaxis && apex.xaxis.labels) || {}).show !== false ? 30 : 10;
+      // Given rows in a sections view, the grid sets the height.
       const want = Math.max(this._height(), 16 + MIN_PLOT_PX + xRoom + rows * LEGEND_ROW);
-      if (this._plot.clientHeight !== want) {
+      if (!this._fixedHeight() && this._plot.clientHeight !== want) {
         this._plot.style.height = `${want}px`;
         this._chart.resize();
       }

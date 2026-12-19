@@ -89,6 +89,7 @@ otherwise.
 | `all_series_config` | Defaults for every series. |
 | `entities` | Stands in for `series`, as in apexcharts-card. This is how [auto-entities](https://github.com/thomasloven/lovelace-auto-entities) fills a chart with the sensors it matched; an entry may be a bare entity id. |
 | `show_ignored` | Plotkit only. `false` hides the "not drawn" line. |
+| `grid_options` | Sections views. A chart takes a section's full width (6 of 12 columns at the least) and its own height; given `rows` (the resize handle), it fills them. |
 
 ### Series
 
@@ -99,6 +100,7 @@ otherwise.
 | `curve` | `smooth`, `straight`, `stepline` (`monotoneCubic` draws as `smooth`). |
 | `group_by.duration`, `group_by.func`, `group_by.fill` | `func`: `avg`, `min`, `max`, `first`, `last`, `sum`, `delta`, `median`, or `raw` (the default: not grouped). `fill`: `last`, `zero`, `null`. |
 | `statistics.type`, `statistics.period`, `statistics.align` | Long-term statistics. `align` defaults to `middle`. |
+| `data_generator` | JavaScript body that returns the series' points, in place of its history: see [data_generator](#data_generator). |
 | `transform` | JavaScript body with `x` (the state as Home Assistant has it, so `'on'` is a string), `hass` and `entity`. Return a number, or `null` for a gap. |
 | `yaxis_id` | Which `yaxis` entry the series uses. |
 | `show.in_header` | `true`, `false` or `raw` (the live state rather than the last plotted value). |
@@ -198,6 +200,30 @@ Labels that would overlap are dropped. A line's labels sit above its points
 on a chip of its colour (`background.enabled: false` for plain text). A
 column's label sits past its end, below a negative one; in a stack, in the
 middle of its part, where it fits, and a `total` label on top.
+
+### data_generator
+
+```yaml
+graph_span: 24h
+span:
+  start: day
+series:
+  - entity: sensor.solcast_pv_forecast_forecast_today
+    name: Forecast
+    unit: kW
+    data_generator: |
+      return entity.attributes.detailedForecast.map((p) => [p.period_start, p.pv_estimate]);
+```
+
+As in apexcharts-card: the body runs as an `async` function given `entity`
+(the entity's state object), `start` and `end` (the chart's window, as
+Dates), `hass` and `variables` (always `{}`). `moment` is not provided: use
+`Date`. It returns `[time, value]` (or `{x, y}`) points, the time as
+milliseconds, a Date or a date string. No history is fetched for the
+series; the body runs again when its entity changes and at each
+`update_interval`. Its points may lie ahead of now (a forecast), and
+`group_by` groups them all; `transform` is not applied. The header and
+legend show its last point.
 
 ### `ignore_brief`
 

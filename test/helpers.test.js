@@ -363,3 +363,27 @@ test("ignoredKeys: data labels and stackType are drawn", () => {
       dataLabels: { enabled: true, enabledOnSeries: [0], offsetY: -4, style: { fontSize: "11px" }, background: { enabled: false } } },
   }), []);
 });
+
+test("generatedPoints: what a data_generator may return", () => {
+  const t = Date.UTC(2026, 11, 19, 12);
+  assert.deepEqual(H.generatedPoints([[t + 1800e3, 2], [new Date(t), "1.5"], ["2026-12-19T13:00:00Z", null]]),
+    [[t, 1.5], [t + 1800e3, 2], [t + 3600e3, null]]);
+  assert.deepEqual(H.generatedPoints([{ x: t, y: 3 }, { x: "not a time", y: 4 }, null]), [[t, 3]]);
+  assert.deepEqual(H.generatedPoints([[t, "on"]]), [[t, null]]);
+  assert.deepEqual(H.generatedPoints(undefined), []);
+  assert.throws(() => H.generatedPoints({ a: 1 }));
+});
+
+test("makeGenerator: an async body with apexcharts-card's arguments", async () => {
+  assert.equal(H.makeGenerator(""), null);
+  const g = H.makeGenerator("return entity.attributes.f.map((p) => [p.t, p.v * 2 + (end - start)]);");
+  const out = await g({ attributes: { f: [{ t: 1, v: 2 }] } }, new Date(0), new Date(10), {}, undefined, {});
+  assert.deepEqual(out, [[1, 14]]);
+  const a = H.makeGenerator("const x = await Promise.resolve(5); return [[0, x]];");
+  assert.deepEqual(await a(), [[0, 5]]);
+});
+
+test("ignoredKeys: data_generator is drawn", () => {
+  assert.deepEqual(H.ignoredKeys({ series: [{ entity: "sensor.a", data_generator: "return [];" }],
+    grid_options: { columns: 6, rows: 4 } }), []);
+});
