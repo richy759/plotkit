@@ -1,6 +1,6 @@
 {
   "name": "plotkit",
-  "version": "0.2.0",
+  "version": "0.3.0-beta.1",
   "private": true,
   "description": "History charts for Home Assistant dashboards, drawn with Apache ECharts; reads apexcharts-card configs.",
   "type": "module",

@@ -24,7 +24,7 @@
  * echarts.esm.min.js, with its LICENSE and NOTICE.
  */
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0-beta.1";
 
 // ---------------------------------------------------------------- helpers
 // Pure functions, no DOM: covered by test/helpers.test.js.
