@@ -232,3 +232,95 @@ test("axisConfigs: title colour from either place", () => {
   const [b] = H.axisConfigs({ apex_config: { yaxis: [{ title: { text: "V", style: { color: "#0f0" } } }] } });
   assert.equal(b.titleColor, "#0f0");
 });
+
+test("dashPattern and seriesDash: apexcharts dash settings", () => {
+  assert.deepEqual(H.dashPattern(4), [4, 4]);
+  assert.equal(H.dashPattern(0), "solid");
+  assert.deepEqual(H.dashPattern("8 3 2 3"), [8, 3, 2, 3]);
+  assert.deepEqual(H.dashPattern([5, 2]), [5, 2]);
+  assert.deepEqual(H.dashPattern("6"), [6, 6]);
+  assert.equal(H.dashPattern(undefined), null);
+  assert.equal(H.dashPattern("dashed"), null);
+  assert.equal(H.dashPattern(-1), null);
+  // stroke.dashArray: one setting for all, or a list by series
+  assert.deepEqual(H.seriesDash(5, 1), [5, 5]);
+  assert.equal(H.seriesDash([0, 5], 0), "solid");
+  assert.deepEqual(H.seriesDash([0, 5], 1), [5, 5]);
+  assert.equal(H.seriesDash([0, 5], 2), "solid");
+  assert.deepEqual(H.seriesDash(["8 3", 0], 0), [8, 3]);
+  assert.equal(H.seriesDash(undefined, 0), "solid");
+});
+
+test("axisExtents: plain and stacked", () => {
+  const a = { axis: 0, data: [[1, -200], [2, 300], [3, null]] };
+  const b = { axis: 0, data: [[1, 100], [2, 400], [3, 50]] };
+  const c = { axis: 1, data: [[1, 20], [2, 80], [3, 60]] };
+  assert.deepEqual(H.axisExtents([a, b, c], 3, false), [[-200, 400], [20, 80], null]);
+  // stacked: positives and negatives add up apart
+  assert.deepEqual(H.axisExtents([a, b, c], 2, true), [[-200, 700], [20, 80]]);
+  assert.deepEqual(H.axisExtents([{ axis: 0, data: [[1, 5], [2, 7]] }], 1, true), [[5, 7]]);
+});
+
+test("alignAxes: zero at the same height", () => {
+  // battery power (W, mostly discharging) next to state of charge set to 0-100
+  const [w, soc] = H.alignAxes([{ lo: -2300, hi: 700, decimals: 0 }, { lo: 30, hi: 90, min: 0, max: 100, decimals: 0 }]);
+  assert.deepEqual(w, { min: -3000, max: 2000, interval: 1000 });
+  assert.deepEqual(soc, { min: -150, max: 100, interval: 50 });
+  for (const z of [w, soc]) {
+    assert.equal(-z.min / (z.max - z.min), 0.6);   // zero 60% of the way up on both
+    assert.ok(Number.isInteger(Math.round((z.max - z.min) / z.interval * 1e9) / 1e9));
+  }
+  // two automatic axes: every step a nice number
+  const auto = H.alignAxes([{ lo: -2.3, hi: 0.7 }, { lo: 0, hi: 3000 }]);
+  const parts = auto.map((z) => [-z.min / z.interval, z.max / z.interval]);
+  assert.deepEqual(parts[0], parts[1]);
+  for (const z of auto) assert.ok([1, 2, 2.5, 5].includes(Number((z.interval / 10 ** Math.floor(Math.log10(z.interval))).toPrecision(6))));
+  assert.ok(auto[0].min <= -2.3 && auto[0].max >= 0.7 && auto[1].max >= 3000);
+  // decimals 0: no step of 2.5
+  const [i] = H.alignAxes([{ lo: -4, hi: 6, decimals: 0 }, { lo: 0, hi: 9, decimals: 0 }]);
+  assert.ok(Number.isInteger(i.interval));
+});
+
+test("alignAxes: left to ECharts", () => {
+  // one axis
+  assert.equal(H.alignAxes([{ lo: -5, hi: 5 }]), null);
+  // nothing below zero and no second axis set to a range: alignTicks does it
+  assert.equal(H.alignAxes([{ lo: 0, hi: 3000 }, { lo: 20, hi: 80 }]), null);
+  assert.equal(H.alignAxes([{ lo: 0, hi: 3000 }, { lo: 20, hi: 80, min: 0 }]), null);
+  // the other axis doesn't reach zero (a temperature of 15-25 °C)
+  assert.equal(H.alignAxes([{ lo: -500, hi: 500 }, { lo: 15, hi: 25 }]), null);
+  // the first axis (the gridlines) doesn't reach zero
+  assert.equal(H.alignAxes([{ lo: 15, hi: 25 }, { lo: -500, hi: 500 }, { lo: 0, hi: 9 }]), null);
+  // no data on the other axis
+  assert.equal(H.alignAxes([{ lo: -5, hi: 5 }, { lo: null, hi: null }]), null);
+});
+
+test("alignAxes: an axis outside the zero group still shares the gridlines", () => {
+  const z = H.alignAxes([{ lo: -500, hi: 500 }, { lo: 15, hi: 25 }, { lo: 0, hi: 9 }]);
+  const T = (a) => Math.round((a.max - a.min) / a.interval);
+  assert.equal(T(z[1]), T(z[0]));
+  assert.equal(T(z[2]), T(z[0]));
+  assert.ok(z[1].min <= 15 && z[1].max >= 25);
+  assert.equal(-z[0].min / (z[0].max - z[0].min), -z[2].min / (z[2].max - z[2].min));
+  // a flat line (one value) is left to ECharts
+  assert.equal(H.alignAxes([{ lo: -5, hi: 5 }, { lo: 0, hi: 9 }, { lo: 3, hi: 3 }])[2], null);
+});
+
+test("alignAxes: a second axis set to 0-100 gets round steps", () => {
+  // solar power (W) next to a state of charge set to 0-100: was 0, 14.29, 28.57, ...
+  const [w, soc] = H.alignAxes([{ lo: 0, hi: 3000 }, { lo: 30, hi: 90, min: 0, max: 100 }]);
+  assert.deepEqual(soc, { min: 0, max: 100, interval: 25 });
+  assert.deepEqual(w, { min: 0, max: 4000, interval: 1000 });
+  // a temperature first: its own round steps over the same count
+  const [t, s2] = H.alignAxes([{ lo: 15.2, hi: 24.6 }, { lo: 30, hi: 90, min: 0, max: 100 }]);
+  assert.deepEqual(s2, { min: 0, max: 100, interval: 25 });
+  assert.deepEqual(t, { min: 15, max: 25, interval: 2.5 });
+  // a range that can't split into round steps still lines up
+  const [a, b] = H.alignAxes([{ lo: 0, hi: 10 }, { lo: 1, hi: 6, min: 0, max: 7 }]);
+  assert.equal(Math.round((b.max - b.min) / b.interval), Math.round((a.max - a.min) / a.interval));
+  assert.deepEqual([b.min, b.max], [0, 7]);
+});
+
+test("ignoredKeys: stroke.dashArray is drawn", () => {
+  assert.deepEqual(H.ignoredKeys({ apex_config: { stroke: { dashArray: [0, 5] } } }), []);
+});

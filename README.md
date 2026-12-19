@@ -116,10 +116,15 @@ Only these parts of `apex_config` are read:
 - `colors`
 - `legend.show`
 - `stroke.width`, `stroke.curve`
+- `stroke.dashArray`: a number draws dashes and gaps of that length (`0` is
+  solid), a string such as `"8 3 2 3"` is the pattern; a list gives one of
+  these to each series in turn. Lines and areas only.
 - `plotOptions.bar.columnWidth`, `plotOptions.bar.borderRadius`
 - `xaxis.labels.format`, `xaxis.labels.show`, `xaxis.labels.datetimeFormatter.day`
 - `tooltip.x.format`
-- `annotations.yaxis[]`: `y`, `borderColor`, `strokeDashArray`, `label.text`, `label.style`
+- `annotations.yaxis[]`: `y`, `borderColor`, `strokeDashArray`, `label.text`, `label.style`.
+  `strokeDashArray` works as `stroke.dashArray` does; left out, it is `1`
+  (a dotted line), as in apexcharts.
 - `fill.type: gradient` with `fill.gradient.opacityFrom` / `opacityTo`: areas and
   columns fade from top to bottom (`shadeIntensity` and `stops` are not used)
 - `yaxis` (an object for every axis, or a list by position): `min`, `max`,
@@ -200,7 +205,14 @@ than 15 seconds and would be dropped.
 - **Daily statistics bars sit on their own day.** apexcharts-card 2.2 draws
   them a day late.
 - **Axis ticks are round numbers**, and a second axis lines up with the first
-  axis's gridlines.
+  axis's gridlines. That holds for a second axis set to a `min` and `max`
+  too (a 0-100 % axis reads 0, 25, 50, 75, 100, not 14.29, 28.57, ...).
+- **Zero is at the same height on every y axis that reaches it** when one
+  of them goes below zero (battery charge and discharge in W next to its
+  charge in %), as long as the first axis reaches zero. An axis set to
+  `min: 0` is extended below zero to line up, and that part is left
+  unlabelled.
+- **A series hidden from the legend stays hidden** while the chart updates.
 - Stacked series hold their last value between their own updates, so two
   sensors that update at different moments stack smoothly.
 - **A chart that can't be seen does nothing**: on a hidden page (another

@@ -275,6 +275,7 @@ const HANDLED = [
   "yaxis[].apex_config.title.style", "yaxis[].apex_config.title.style.color",
   "apex_config.dataLabels", "apex_config.dataLabels.enabled",
   "apex_config.stroke", "apex_config.stroke.width", "apex_config.stroke.curve", "apex_config.stroke.show",
+  "apex_config.stroke.dashArray",
   "apex_config.plotOptions", "apex_config.plotOptions.bar",
   "apex_config.plotOptions.bar.columnWidth", "apex_config.plotOptions.bar.borderRadius",
   "apex_config.xaxis.type", "apex_config.xaxis.labels.show",
@@ -390,6 +391,152 @@ function alignForStack(seriesData) {
   });
 }
 
+// An apexcharts dash setting (stroke.dashArray, strokeDashArray) as an
+// ECharts line type: a number draws dashes and gaps of that length, a list
+// or a string such as "8 3 2 3" is the pattern, and 0 is solid. null when
+// nothing usable is set.
+function dashPattern(v) {
+  if (v === undefined || v === null || v === "") return null;
+  const n = (Array.isArray(v) ? v : typeof v === "string" ? v.trim().split(/[\s,]+/) : [v]).map(Number);
+  if (!n.length || n.some((x) => !Number.isFinite(x) || x < 0)) return null;
+  if (n.every((x) => x === 0)) return "solid";
+  return n.length === 1 ? [n[0], n[0]] : n;
+}
+
+// apex_config.stroke.dashArray for the k-th series drawn: one setting for
+// every series, or a list by series.
+function seriesDash(dashArray, k) {
+  return dashPattern(Array.isArray(dashArray) ? dashArray[k] : dashArray) || "solid";
+}
+
+// Each y axis's data range, [lo, hi], or null for an axis with no data.
+// series: [{ axis, data: [[t, v], ...] }]. Stacked series (on the shared
+// timestamps alignForStack gives) add up per x, negatives and positives
+// apart, as ECharts stacks them.
+function axisExtents(series, count, stacked) {
+  const ext = Array.from({ length: count }, () => null);
+  const add = (a, v) => {
+    if (!ext[a]) ext[a] = [v, v];
+    else { ext[a][0] = Math.min(ext[a][0], v); ext[a][1] = Math.max(ext[a][1], v); }
+  };
+  if (!stacked) {
+    for (const s of series) for (const p of s.data) if (Number.isFinite(p[1])) add(s.axis, p[1]);
+    return ext;
+  }
+  for (let a = 0; a < count; a++) {
+    const on = series.filter((s) => s.axis === a);
+    const len = Math.max(0, ...on.map((s) => s.data.length));
+    for (let i = 0; i < len; i++) {
+      let pos = 0, neg = 0, any = false, hasPos = false, hasNeg = false;
+      for (const s of on) {
+        const v = s.data[i] && s.data[i][1];
+        if (!Number.isFinite(v)) continue;
+        any = true;
+        if (v > 0) { pos += v; hasPos = true; } else if (v < 0) { neg += v; hasNeg = true; }
+      }
+      if (hasPos) add(a, pos);
+      if (hasNeg) add(a, neg);
+      if (any && !hasPos && !hasNeg) add(a, 0);
+    }
+  }
+  return ext;
+}
+
+// Axis steps: 1, 2, 2.5 and 5 times a power of ten, with no more places
+// than the axis's decimals.
+const NICE = [1, 2, 2.5, 5];
+const round12 = (x) => Number(x.toPrecision(12));
+function stepFits(step, decimals) {
+  if (decimals === undefined) return true;
+  const f = step * Math.pow(10, decimals);
+  return f >= 1 - 1e-9 && Math.abs(f - Math.round(f)) < 1e-6;
+}
+function isNice(step, decimals) {
+  const m = round12(step / Math.pow(10, Math.floor(Math.log10(step))));
+  return NICE.includes(m) && stepFits(step, decimals);
+}
+function niceCeil(x, decimals) {
+  for (let e = Math.floor(Math.log10(x)); ; e++) {
+    for (const m of NICE) {
+      const s = round12(m * Math.pow(10, e));
+      if (s >= x * (1 - 1e-9) && stepFits(s, decimals)) return s;
+    }
+  }
+}
+
+// An axis in the zero-aligned group: n intervals below zero and p above.
+// Its step comes from a hard limit when it has one (min below zero, or max
+// above), or is the roundest that holds its range. null when it can't.
+function fitZero(a, [L, H], n, p) {
+  const hardLo = a.min !== undefined && a.min < 0, hardHi = a.max !== undefined && a.max > 0;
+  const step = hardLo ? -a.min / n : hardHi ? a.max / p : niceCeil(Math.max(-L / n, H / p), a.decimals);
+  if (n * step < -L * (1 - 1e-9) || p * step < H * (1 - 1e-9)
+    || (hardLo && hardHi && Math.abs(p * step - a.max) > 1e-9 * a.max)) return null;
+  return { start: -n * step, step, hard: hardLo || hardHi };
+}
+
+// Any other axis, over T intervals: from its min to its max when both are
+// set, otherwise from a set limit or a whole number of steps, with the
+// roundest step that holds its range.
+function fitSpan(a, [L, H], T) {
+  if (a.min !== undefined && a.max !== undefined) return { start: a.min, step: (a.max - a.min) / T, hard: true };
+  if (a.min !== undefined) return { start: a.min, step: niceCeil((H - L) / T, a.decimals) };
+  if (a.max !== undefined) {
+    const step = niceCeil((H - L) / T, a.decimals);
+    return { start: a.max - T * step, step };
+  }
+  for (let step = niceCeil((H - L) / T, a.decimals); ; step = niceCeil(step * 1.0001, a.decimals)) {
+    const start = Math.floor(L / step + 1e-9) * step;
+    if (start + T * step >= H - 1e-9 * Math.abs(H)) return { start, step };
+  }
+}
+
+// The y axes' gridlines, shared, when ECharts' own alignTicks would not do:
+// - zero at the same height on every axis that has it in range, when one
+//   of them goes below zero (a battery's charge and discharge in W next to
+//   its charge in %). The first axis has to be one of them.
+// - a second axis set to a min and a max (0-100 %): alignTicks splits that
+//   into as many parts as the first axis has, so 14.29, 28.57, ...
+// axes: [{ lo, hi, min, max, decimals }]: the data range (soft limits
+// included; null with no data) and the hard limits (numbers, or undefined).
+// Every axis gets T intervals (3 to 8), the zero-aligned ones n below zero
+// and p above, each axis its own step, chosen to leave the least height
+// unused and the steps round. Returns per axis { min, max, interval }, or
+// null for an axis with no range (no data, or one flat value: ECharts
+// places it); null when ECharts' alignTicks is left to do it. An axis set
+// to start at 0 may be extended below it: the card leaves that part
+// unlabelled.
+function alignAxes(axes) {
+  const range = axes.map((a) => {
+    const L = a.min !== undefined ? a.min : a.lo, H = a.max !== undefined ? a.max : a.hi;
+    return Number.isFinite(L) && Number.isFinite(H) && L < H ? [L, H] : null;
+  });
+  const zeroIn = range.map((r) => !!r && r[0] <= 0 && r[1] >= 0);
+  const zero = zeroIn[0] && zeroIn.filter(Boolean).length >= 2
+    && range.some((r, k) => zeroIn[k] && r[0] < 0 && r[1] > 0);
+  const fixed = axes.some((a, k) => k > 0 && range[k] && a.min !== undefined && a.max !== undefined);
+  if (!range[0] || range.filter(Boolean).length < 2 || !(zero || fixed)) return null;
+  let best = null;
+  for (let T = 3; T <= 8; T++) {
+    for (let n = zero ? 1 : 0; n < (zero ? T : 1); n++) {
+      const p = T - n;
+      let cost = 0.05 * Math.abs(T - 5);   // about five intervals, as ECharts picks
+      const fits = axes.map((a, k) => {
+        if (!range[k] || cost === Infinity) return null;
+        const f = zero && zeroIn[k] ? fitZero(a, range[k], n, p) : fitSpan(a, range[k], T);
+        if (!f) { cost = Infinity; return null; }
+        if (f.hard && !isNice(f.step, a.decimals)) cost += 1;
+        // The height each axis leaves unused; the first axis's counts twice
+        // (it draws the gridlines, and an axis set to 0-100 can give way).
+        cost += (k === 0 ? 2 : 1) * (T * f.step) / (range[k][1] - range[k][0]);
+        return { min: round12(f.start), max: round12(f.start + T * f.step), interval: f.hard ? f.step : round12(f.step) };
+      });
+      if (cost < (best ? best.cost : Infinity)) best = { cost, fits };
+    }
+  }
+  return best ? best.fits : null;
+}
+
 // A colour with an alpha, for gradient fills: #rgb, #rrggbb, rgb() or rgba().
 // Anything else (a colour name) comes back unchanged.
 function withAlpha(color, a) {
@@ -459,6 +606,7 @@ const HELPERS = {
   mergeTail, toNumber, statisticsPoints, makeTransform, withSeries, mergeSeries, ignoredKeys, formatTime,
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize, withAlpha, gradientFill,
+  dashPattern, seriesDash, axisExtents, alignAxes,
 };
 
 // ---------------------------------------------------------------- the card
@@ -930,8 +1078,12 @@ if (typeof customElements === "undefined") {
     async _draw() {
       if (!this._data || !this._plot || this._idle()) return;
       const echarts = await loadEcharts();
-      if (!this._chart) this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
-      else if (this._chart.getWidth() !== this._plot.clientWidth
+      if (!this._chart) {
+        this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
+        // Zero-aligned axes are fitted to the series shown: refit when one
+        // is hidden or shown.
+        this._chart.on("legendselectchanged", () => { if (this._aligned) this._draw(); });
+      } else if (this._chart.getWidth() !== this._plot.clientWidth
         || this._chart.getHeight() !== this._plot.clientHeight) this._chart.resize();
       const css = getComputedStyle(this);
       const text = css.getPropertyValue("--primary-text-color").trim() || "#212121";
@@ -941,8 +1093,15 @@ if (typeof customElements === "undefined") {
       const apex = cfg.apex_config || {};
       const width = this._plot.clientWidth || 400;
       const span = this._window.end - this._window.start;
+      // Series hidden from the legend stay hidden: each draw replaces the
+      // whole option, legend state included, and a live chart redraws every
+      // few seconds.
+      const prev = this._chart.getOption();
+      const selected = Object.assign({}, prev && prev.legend && prev.legend[0] && prev.legend[0].selected);
       if (this._kind !== "line") {
-        this._chart.setOption(this._pieOption(text, width), { notMerge: true });
+        const pie = this._pieOption(text, width);
+        pie.legend.selected = selected;
+        this._chart.setOption(pie, { notMerge: true });
         this._renderHeader();
         return;
       }
@@ -1043,14 +1202,49 @@ if (typeof customElements === "undefined") {
           smooth: curve === "smooth" || curve === "monotoneCubic" ? 0.3 : false,
           smoothMonotone: "x",
           step: curve === "stepline" ? "end" : false,
-          lineStyle: { width: lw, opacity: s.opacity !== undefined ? s.opacity : 1 },
+          lineStyle: { width: lw, opacity: s.opacity !== undefined ? s.opacity : 1,
+            type: seriesDash(stroke.dashArray, k) },
           areaStyle: kind !== "area" ? undefined : gradientFill(apex.fill, color)
             ? { color: gradientFill(apex.fill, color), opacity: s.opacity !== undefined ? s.opacity : 1 }
             : { opacity: s.opacity !== undefined ? s.opacity * 0.5 : 0.25 },
         });
       });
 
-      // ---- y annotations: a dashed line and label, on the first axis
+      // ---- shared gridlines where alignTicks won't do (see alignAxes):
+      // zero at the same height, round steps on a 0-100 axis; fitted to the
+      // series the legend shows
+      const ext = axisExtents(series.filter((x) => selected[x.name] !== false)
+        .map((x) => ({ axis: x.yAxisIndex, data: x.data })), axes.length, !!cfg.stacked);
+      const fit = alignAxes(ycfg.map((y, k) => {
+        let [lo, hi] = ext[k] || [null, null];
+        const sMin = soft(y.min, (r, n) => n), sMax = soft(y.max, (r, n) => n);
+        if (typeof sMin === "function") lo = lo === null ? sMin() : Math.min(lo, sMin());
+        if (typeof sMax === "function") hi = hi === null ? sMax() : Math.max(hi, sMax());
+        return { lo, hi, decimals: y.decimals,
+          min: typeof y.min === "number" ? y.min : undefined, max: typeof y.max === "number" ? y.max : undefined };
+      }));
+      this._aligned = !!fit;
+      (fit || []).forEach((z, k) => {
+        if (!z) return;
+        const y = ycfg[k];
+        // Nothing labelled outside the axis's own min and max (a 0-100 %
+        // axis extended below 0 to line up).
+        const out = (v) => (typeof y.min === "number" && v < y.min - 1e-9 * Math.abs(z.interval))
+          || (typeof y.max === "number" && v > y.max + 1e-9 * Math.abs(z.interval));
+        // Without decimals, enough places for the step (2.5, 0.25; 33.3 for
+        // a range that doesn't split evenly).
+        const places = y.decimals !== undefined ? y.decimals
+          : Math.max(0, Math.min(10, 2 - Math.floor(Math.log10(z.interval))));
+        Object.assign(axes[k], {
+          min: z.min, max: z.max, interval: z.interval, alignTicks: false,
+          axisLabel: Object.assign({}, axes[k].axisLabel, {
+            formatter: (v) => out(v) ? "" : formatNumber(v, places, y.decimals !== undefined),
+          }),
+        });
+      });
+
+      // ---- y annotations: a line and label, on the first axis. Dashed
+      // unless strokeDashArray says otherwise, as in apexcharts.
       const notes = (apex.annotations && apex.annotations.yaxis) || [];
       if (notes.length) {
         const host = series.find((x) => x.yAxisIndex === 0) || series[0];
@@ -1058,7 +1252,8 @@ if (typeof customElements === "undefined") {
           silent: true, symbol: "none",
           data: notes.map((n) => ({
             yAxis: n.y,
-            lineStyle: { color: n.borderColor || sub, type: n.strokeDashArray ? "dashed" : "solid", width: 1 },
+            lineStyle: { color: n.borderColor || sub, width: 1,
+              type: dashPattern(n.strokeDashArray !== undefined ? n.strokeDashArray : 1) || "solid" },
             label: {
               show: !!(n.label && n.label.text), formatter: (n.label && n.label.text) || "",
               position: "insideEndTop", color: (n.label && n.label.style && n.label.style.color) || text,
@@ -1103,7 +1298,7 @@ if (typeof customElements === "undefined") {
           right: sideCount.right ? 64 + AXIS_W * (sideCount.right - 1) : 16,
           top: 16, bottom: (xLabels ? 30 : 10) + rows * LEGEND_ROW },
         legend: { show: legend, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
-          itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText },
+          itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText, selected },
         tooltip: {
           trigger: "axis",
           formatter: (items) => {
