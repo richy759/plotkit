@@ -387,3 +387,104 @@ test("ignoredKeys: data_generator is drawn", () => {
   assert.deepEqual(H.ignoredKeys({ series: [{ entity: "sensor.a", data_generator: "return [];" }],
     grid_options: { columns: 6, rows: 4 } }), []);
 });
+
+test("addDuration: calendar units, 24h as a day, a short month's last day", () => {
+  assert.equal(H.addDuration(local(2026, 11, 1), "1month"), local(2027, 0, 1));
+  assert.equal(H.addDuration(local(2027, 0, 1), "1y", -1), local(2026, 0, 1));
+  assert.equal(H.addDuration(local(2027, 2, 31), "1month", -1), local(2027, 1, 28));
+  assert.equal(H.addDuration(local(2028, 1, 29), "1y"), local(2029, 1, 28));
+  assert.equal(H.addDuration(local(2027, 2, 28), "24h"), local(2027, 2, 29));
+  assert.equal(H.addDuration(local(2026, 9, 25), "1d"), local(2026, 9, 26));
+  assert.equal(H.addDuration(local(2027, 2, 25), "1w"), local(2027, 3, 1));
+  assert.equal(H.addDuration(local(2026, 5, 1), "-1min"), local(2026, 4, 31, 23, 59));
+  assert.equal(H.addDuration(local(2026, 5, 1), "+28h"), local(2026, 5, 2, 4));
+  assert.equal(H.addDuration(1000, "1.5d"), 1000 + 1.5 * 86400e3);
+  assert.equal(H.addDuration(1000, undefined), 1000);
+  assert.throws(() => H.addDuration(0, "5 fortnights"));
+});
+
+test("chartWindow: a pinned window follows the calendar", () => {
+  const w = (graph_span, span, ...at) => H.chartWindow({ graph_span, span }, local(...at));
+  assert.deepEqual(w("1month", { start: "month" }, 2026, 11, 31, 12),
+    { start: local(2026, 11, 1), end: local(2027, 0, 1) });
+  assert.deepEqual(w("1month", { start: "month", offset: "-1min" }, 2026, 11, 31, 12),
+    { start: local(2026, 10, 30, 23, 59), end: local(2026, 11, 31, 23, 59) });
+  assert.deepEqual(w("1y", { end: "month" }, 2026, 11, 29), { start: local(2026, 0, 1), end: local(2027, 0, 1) });
+  // the days the clocks change (in a zone that has them)
+  assert.deepEqual(w("24h", { start: "day" }, 2026, 9, 25, 12), { start: local(2026, 9, 25), end: local(2026, 9, 26) });
+  assert.deepEqual(w("24h", { start: "day" }, 2027, 2, 28, 12), { start: local(2027, 2, 28), end: local(2027, 2, 29) });
+  assert.deepEqual(w("30d", { end: "day" }, 2026, 10, 5, 12), { start: local(2026, 9, 7), end: local(2026, 10, 6) });
+});
+
+test("groupBy: day buckets start at midnight across a clock change", () => {
+  // a daily total that climbs from 0 to 24 through each day
+  const from = local(2027, 2, 26), to = local(2027, 2, 31), pts = [];
+  for (let t = from; t < to; t += 600e3) pts.push([t, new Date(t).getHours() + new Date(t).getMinutes() / 60]);
+  const day = H.bucketStep({ graph_span: "5d", span: { start: "day" } }, "1d", from + 3600e3);
+  const got = H.groupBy(pts, from, to, to, day, "last", "last", 0);
+  assert.deepEqual(got.slice(0, 5).map((p) => p[0]), [26, 27, 28, 29, 30].map((d) => local(2027, 2, d)));
+  assert.ok(got.slice(0, 5).every((p) => p[1] > 23.8));
+});
+
+test("bucketStep: the calendar in a pinned window, fixed in a rolling one", () => {
+  const at = local(2026, 11, 29, 18), edges = (config, d, n) => {
+    const step = H.bucketStep(config, d, at);
+    return Array.from({ length: n }, (x, k) => step(k));
+  };
+  assert.deepEqual(edges({ graph_span: "1y", span: { end: "month" } }, "1month", 3),
+    [local(2026, 0, 1), local(2026, 1, 1), local(2026, 2, 1)]);
+  // the offset shifts each edge: one bucket for the month, not one and a day
+  assert.deepEqual(edges({ graph_span: "1month", span: { start: "month", offset: "-1min" } }, "1month", 2),
+    [local(2026, 10, 30, 23, 59), local(2026, 11, 31, 23, 59)]);
+  assert.equal(H.bucketStep({ graph_span: "7d" }, "1d", at), 86400e3);
+  assert.throws(() => H.groupBy([[0, 1]], 0, 900e3, 1e12, H.bucketStep({ span: { start: "day" } }, "0min", at), "avg", "last"));
+  // a rolling year in months stays 12 equal buckets
+  const w = H.chartWindow({ graph_span: "1y" }, at);
+  assert.equal(H.groupBy([[w.start, 1]], w.start, w.end, at - 1, H.bucketStep({ graph_span: "1y" }, "1month", at), "last", "last").length, 12);
+});
+
+test("money: the symbol first, its decimals kept", () => {
+  assert.deepEqual(["£", "€", " $ ", "kWh", "£/kWh", "", undefined].map(H.isCurrency),
+    [true, true, true, false, false, false, false]);
+  assert.equal(H.formatMoney(4.6, "£", 2), "£4.60");
+  assert.equal(H.formatMoney(-2.1, "£", 2), "-£2.10");
+  assert.equal(H.formatMoney(-0.001, "£", 2), "£0.00");
+  assert.equal(H.formatMoney(1234.5, "£", 0), "£1,235");
+});
+
+test("isMonthly", () => {
+  const first = [[local(2026, 6, 1), 1], [local(2026, 7, 1), 2]];
+  assert.equal(H.isMonthly({ statistics: { period: "month" } }, []), true);
+  assert.equal(H.isMonthly({ statistics: { period: "day" } }, first), false);
+  assert.equal(H.isMonthly({ group_by: { duration: "1month", func: "last" } }, first), true);
+  assert.equal(H.isMonthly({ group_by: { duration: "1month", func: "last" } }, [[local(2026, 10, 30, 23, 59), 1]]), false);
+  assert.equal(H.isMonthly({ group_by: { duration: "3month", func: "sum" } }, first), false);
+  assert.equal(H.isMonthly({ group_by: { duration: "1min", func: "last" } }, first), false);
+  assert.equal(H.isMonthly({ data_generator: "x" }, first), true);
+  assert.equal(H.isMonthly({ data_generator: "x" }, [[local(2026, 6, 1, 12), 1], [local(2026, 6, 2, 12), 2]]), false);
+  assert.equal(H.isMonthly({ data_generator: "x" }, first.slice(0, 1)), false);
+  assert.equal(H.isMonthly({}, first), false);
+});
+
+test("barWidth: stacked columns don't share their width", () => {
+  assert.equal(H.barWidth("80%", [0, 0], false), "40%");
+  assert.equal(H.barWidth("80%", [0, 0, 0], true), "80%");
+  assert.equal(H.barWidth("80%", [0, 0, 1], true), "40%");
+  assert.equal(H.barWidth("630%", [0, 0], true), "100%");
+});
+
+test("extremaPoints and stackedTop", () => {
+  const p = [[1, 5], [2, null], [3, 9], [4, 9], [5, -2]];
+  assert.deepEqual(H.extremaPoints(p, true), [[3, 9, 2], [5, -2, 4]]);
+  assert.deepEqual(H.extremaPoints(p, "min"), [[5, -2, 4]]);
+  assert.deepEqual(H.extremaPoints([[1, 4], [2, 4]], true), [[1, 4, 0]]);
+  assert.deepEqual(H.extremaPoints([[1, null]], true), []);
+  const d = [[[1, 2]], [[1, -3]], [[1, 4]], [[1, 5]]];
+  assert.equal(H.stackedTop(d, [0, 0, 0, 0], [true, true, true, true], 3, 0), 11);
+  assert.equal(H.stackedTop(d, [0, 0, 0, 0], [false, true, true, true], 3, 0), 9);
+  assert.equal(H.stackedTop(d, [0, 0, 1, 0], [true, true, true, true], 3, 0), 7);
+  assert.equal(H.stackedTop(d, [0, 0, 0, 0], [true, true, true, true], 1, 0), -3);
+  // a 0 sits on whatever is nearest below it, below zero too
+  assert.equal(H.stackedTop([[[1, -3]], [[1, 0]]], [0, 0], [true, true], 1, 0), -3);
+  assert.equal(H.stackedTop([[[1, 2]], [[1, -3]], [[1, 0]]], [0, 0, 0], [true, true, true], 2, 0), -3);
+});

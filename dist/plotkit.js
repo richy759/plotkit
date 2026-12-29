@@ -74,24 +74,67 @@ function addUnit(ms, unit) {
   return d.getTime();
 }
 
+// The same number of units on in local time: days, weeks, months and years
+// follow the calendar (a day is 23 or 25 hours when the clocks change, a
+// month 28 to 31 days), and "24h" counts as a day. A day the month lacks
+// becomes its last one. Anything else (minutes, hours, 1.5d) is a fixed
+// length of time.
+const CALENDAR_UNIT = { d: "day", w: "week", m: "month", y: "year" };
+function addDuration(ms, text, times = 1) {
+  const fixed = parseDuration(text);   // throws on nonsense
+  if (fixed === null) return ms;
+  const m = String(text).trim().match(/^([+-]?\d+(?:\.\d+)?)\s*([a-z]+)$/i);
+  let n = parseFloat(m[1]), unit = m[2].toLowerCase();
+  if (UNIT_MS[unit] === UNIT_MS.h && n % 24 === 0) { n /= 24; unit = "d"; }
+  if (!Number.isInteger(n) || UNIT_MS[unit] < UNIT_MS.d) return ms + fixed * times;
+  n *= times;
+  const d = new Date(ms);
+  switch (CALENDAR_UNIT[unit[0]]) {
+    case "day": d.setDate(d.getDate() + n); break;
+    case "week": d.setDate(d.getDate() + 7 * n); break;
+    default: {
+      const day = d.getDate();
+      d.setDate(1);
+      d.setMonth(d.getMonth() + (unit[0] === "y" ? 12 * n : n));
+      d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+    }
+  }
+  return d.getTime();
+}
+
 // apexcharts-card's window: span.start pins the start to the start of the
 // unit; span.end pins the end to the end of it; otherwise it ends now.
+// A pinned window follows the calendar (addDuration): "1month" from the
+// start of December ends with December.
 function chartWindow(config, now) {
-  const span = parseDuration(config.graph_span || "24h");
+  const span = config.graph_span || "24h";
   const sp = config.span || {};
-  const offset = parseDuration(sp.offset) || 0;
   let start, end;
   if (sp.start) {
-    start = startOf(now, sp.start) + offset;
-    end = start + span;
+    const from = startOf(now, sp.start);
+    start = addDuration(from, sp.offset);
+    end = addDuration(addDuration(from, span), sp.offset);
   } else if (sp.end) {
-    end = addUnit(startOf(now, sp.end), sp.end) + offset;
-    start = end - span;
+    const to = addUnit(startOf(now, sp.end), sp.end);
+    end = addDuration(to, sp.offset);
+    start = addDuration(addDuration(to, span, -1), sp.offset);
   } else {
-    end = now + offset;
-    start = end - span;
+    end = now + (parseDuration(sp.offset) || 0);
+    start = end - parseDuration(span);
   }
   return { start, end };
+}
+
+// A group_by duration for groupBy. In a pinned window: where bucket k starts,
+// following the calendar, counted from the pinned day (or month) and then
+// shifted by span.offset. A rolling window is a fixed length of time, so its
+// buckets are too. now: the time the window was worked out for.
+function bucketStep(config, duration, now) {
+  const fixed = parseDuration(duration), sp = config.span || {};
+  if (!(fixed > 0) || !(sp.start || sp.end)) return fixed;
+  const from = sp.start ? startOf(now, sp.start)
+    : addDuration(addUnit(startOf(now, sp.end), sp.end), config.graph_span || "24h", -1);
+  return (k) => addDuration(addDuration(from, duration, k), sp.offset);
 }
 
 const AGG = {
@@ -120,10 +163,12 @@ const START_SETTLE_MS = 2000;
 // (as apexcharts-card does: the span start sets the grid) and each plots one
 // value at the bucket start. An empty bucket holds the last state seen
 // (fill: last), stops at `now`, and a null (unavailable) leaves a gap.
-function groupBy(points, start, end, now, durationMs, func, fill, settleMs = START_SETTLE_MS) {
+// duration: ms, or a function giving the start of bucket k (bucketStep).
+function groupBy(points, start, end, now, duration, func, fill, settleMs = START_SETTLE_MS) {
   const agg = AGG[func];
   if (!agg) throw new Error(`unsupported group_by func: ${func}`);
-  if (!(durationMs > 0)) throw new Error("group_by.duration must be more than 0");
+  const edge = typeof duration === "function" ? duration : (k) => start + k * duration;
+  if (!(edge(1) > edge(0))) throw new Error("group_by.duration must be more than 0");
   const out = [];
   let i = 0, held = null;
   // The state at (or just after, see START_SETTLE_MS) the window start is
@@ -131,10 +176,11 @@ function groupBy(points, start, end, now, durationMs, func, fill, settleMs = STA
   // month's total, on a month chart), so it must not be averaged or maxed
   // into the first bucket.
   while (i < points.length && points[i][0] <= start + settleMs) held = points[i++][1];
-  for (let t = start; t < end && t <= now; t += durationMs) {
+  for (let k = 0, t = start, next; t < end && t <= now; t = next) {
+    next = edge(++k);
     const vals = [];
     let sawNull = false;
-    while (i < points.length && points[i][0] < t + durationMs) {
+    while (i < points.length && points[i][0] < next) {
       const v = points[i++][1];
       if (v === null) sawNull = true; else vals.push(v);
       held = v;
@@ -361,6 +407,68 @@ function formatNumber(v, precision, fixed = false) {
   int = int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   const neg = Number(v) < 0 && (Number(int.replace(/,/g, "")) || Number(frac));
   return `${neg ? "-" : ""}${int}${frac ? "." + frac : ""}`;
+}
+
+// A currency symbol as a unit goes before the number, with its decimals
+// kept: "£4.60", "-£2.10".
+function isCurrency(unit) {
+  return typeof unit === "string" && /^\p{Sc}$/u.test(unit.trim());
+}
+function formatMoney(v, unit, precision) {
+  const n = formatNumber(v, precision, true);
+  return n.startsWith("-") ? `-${unit.trim()}${n.slice(1)}` : unit.trim() + n;
+}
+
+// A series with one point a month (monthly statistics, or 1month buckets or
+// a data_generator's points on the 1st of each month): its tooltip names the
+// month, not a day in it.
+function isMonthly(s, points) {
+  const g = s.group_by || {};
+  const grouped = !!g.duration && !!g.func && g.func !== "raw";
+  if (s.statistics && !s.data_generator) return s.statistics.period === "month";
+  if (grouped ? !/^1\s*mo(nths?)?$/i.test(String(g.duration).trim()) : !s.data_generator || points.length < 2) return false;
+  return points.every((p) => p[0] === startOf(p[0], "month"));
+}
+
+// apexcharts' columnWidth is the share of a time step its columns fill.
+// Columns side by side divide it; stacked ones stand on each other, one
+// stack for each axis. More than all of it would run into the next step.
+function barWidth(columnWidth, axes, stacked) {
+  const side = stacked ? new Set(axes).size : axes.length;
+  return `${Math.min(parseFloat(columnWidth), 100) / Math.max(side, 1)}%`;
+}
+
+// The highest and lowest points of a line, for show.extremas (true, "min"
+// or "max"): [[t, v, index], ...], the highest first.
+function extremaPoints(points, which) {
+  let hi = -1, lo = -1;
+  points.forEach((p, k) => {
+    if (!Number.isFinite(p[1])) return;
+    if (hi < 0 || p[1] > points[hi][1]) hi = k;
+    if (lo < 0 || p[1] < points[lo][1]) lo = k;
+  });
+  const out = [];
+  if (which !== "min" && hi >= 0) out.push(hi);
+  if (which !== "max" && lo >= 0 && !out.includes(lo)) out.push(lo);
+  return out.map((k) => [points[k][0], points[k][1], k]);
+}
+
+// Where a stacked value is drawn, by ECharts' rule: on the nearest stacked
+// value of its own sign below it (a 0 goes on either). data: the series'
+// points on shared timestamps; axis: each series' axis; on: false for a
+// hidden series.
+function stackedTop(data, axis, on, k, i) {
+  const tops = [];
+  for (let n = 0; n <= k; n++) {
+    const v = data[n][i][1];
+    tops[n] = v;
+    if (axis[n] !== axis[k] || !on[n]) continue;
+    for (let j = n - 1; j >= 0; j--) {
+      if (!on[j] || axis[j] !== axis[k]) continue;
+      if ((v >= 0 && tops[j] > 0) || (v <= 0 && tops[j] < 0)) { tops[n] = v + tops[j]; break; }
+    }
+  }
+  return tops[k];
 }
 
 // apexcharts' color_threshold: each value takes the colour of the highest
@@ -671,6 +779,7 @@ const HELPERS = {
   defaultTimeFormat, formatNumber, lastValue, thresholdColor, thresholdPieces,
   axisConfigs, alignForStack, escapeHtml, uniqueNames, chartType, pieSize, withAlpha, gradientFill,
   dashPattern, seriesDash, axisExtents, alignAxes, labelModes, percentStack,
+  addDuration, bucketStep, isCurrency, formatMoney, isMonthly, barWidth, extremaPoints, stackedTop,
 };
 
 // ---------------------------------------------------------------- the card
@@ -693,6 +802,14 @@ if (typeof customElements === "undefined") {
   // A legend row: 12 px text and the 14 px itemGap, which ECharts also puts
   // between rows.
   const LEGEND_ROW = 26;
+  // ECharts' default font, by its own rule.
+  const FONT = `12px ${/^Win/.test(navigator.platform) ? "Microsoft YaHei" : "sans-serif"}`;
+  let measure = null;
+  const textWidth = (label) => {
+    measure ||= document.createElement("canvas").getContext("2d");
+    measure.font = FONT;
+    return measure.measureText(label).width;
+  };
 
   class PlotkitCard extends HTMLElement {
     setConfig(config) {
@@ -713,7 +830,7 @@ if (typeof customElements === "undefined") {
       this._series.forEach((s) => {
         const y = ycfg[Math.max(ycfg.findIndex((a) => s.yaxis_id && a.id === s.yaxis_id), 0)];
         s._precision = s.float_precision !== undefined ? s.float_precision
-          : y && y.decimals !== undefined ? y.decimals : 1;
+          : y && y.decimals !== undefined ? y.decimals : undefined;
       });
       this._ignored = ignoredKeys(config);
       this._kind = chartType(config);
@@ -759,10 +876,14 @@ if (typeof customElements === "undefined") {
       // card moved between columns gets its ResizeObserver callback before
       // its IntersectionObserver one, and a skipped resize could leave the
       // chart at the width it was first drawn at.
+      // The layout (legend rows, the donut's centre) is worked out for the
+      // width it is drawn at, so a chart resized unseen is drawn again as
+      // soon as it is seen, not when its next fetch comes back.
       this._ro = new ResizeObserver(() => {
         if (!this._chart || !this._plot.clientWidth) return;
         this._chart.resize();
-        this._draw();
+        if (this._idle()) this._stale = true;
+        else this._draw();
       });
       if (this._plot) this._ro.observe(this._plot);
       // Nothing is fetched, followed or drawn while the chart can't be seen:
@@ -772,8 +893,18 @@ if (typeof customElements === "undefined") {
       // IntersectionObserver says otherwise, so a chart further down does
       // not fetch on page load. Coming into view (a screen ahead, by the
       // margin), one refresh catches up.
-      this._onVisible ||= () => { if (!this._idle()) this._refresh(); };
+      this._onVisible ||= () => {
+        if (this._idle()) return;
+        if (this._stale) this._draw();
+        this._refresh();
+      };
       document.addEventListener("visibilitychange", this._onVisible);
+      // A tooltip opened by touch has no pointer leaving the chart to close
+      // it: a touch anywhere else does.
+      this._onPointer ||= (ev) => {
+        if (this._tip && !ev.composedPath().includes(this._plot)) this._hideTip();
+      };
+      document.addEventListener("pointerdown", this._onPointer, true);
       if (typeof IntersectionObserver === "undefined") this._onScreen = true;
       else {
         this._io ||= new IntersectionObserver((entries) => {
@@ -791,11 +922,34 @@ if (typeof customElements === "undefined") {
       clearTimeout(this._drawSoon);
       clearTimeout(this._themeSoon);
       document.removeEventListener("visibilitychange", this._onVisible);
+      document.removeEventListener("pointerdown", this._onPointer, true);
       if (this._io) this._io.disconnect();
       this._onScreen = false;
       this._drawSoon = null;
       if (this._ro) this._ro.disconnect();
-      if (this._chart) { this._chart.dispose(); this._chart = null; }
+      this._disposeChart();
+    }
+
+    _disposeChart() {
+      if (this._chart) this._chart.dispose();
+      this._chart = this._tip = this._slice = null;
+    }
+
+    _hideTip() {
+      this._tip = this._slice = null;
+      if (!this._chart) return;
+      this._chart.dispatchAction({ type: "updateAxisPointer", currTrigger: "leave" });
+      this._chart.dispatchAction({ type: "hideTip" });
+    }
+
+    // Replacing the option closes an open tooltip, and a live chart does it
+    // every few seconds: put it back where the pointer is. A pie's goes by
+    // its slice: with no axes, ECharts closes one shown by position.
+    _setOption(option) {
+      this._chart.setOption(option, { notMerge: true });
+      if (!this._tip) return;
+      if (this._kind === "line") this._chart.dispatchAction({ type: "showTip", x: this._tip[0], y: this._tip[1] });
+      else if (this._slice !== null) this._chart.dispatchAction({ type: "showTip", seriesIndex: 0, dataIndex: this._slice });
     }
 
     static getStubConfig(hass) {
@@ -866,7 +1020,7 @@ if (typeof customElements === "undefined") {
       const showIgnored = this._config.show_ignored !== false && this._ignored.length > 0;
       this._foot.hidden = !showIgnored;
       this._foot.textContent = showIgnored ? `Plotkit ${VERSION} · not drawn: ${this._ignored.join(", ")}` : "";
-      if (this._chart) { this._chart.dispose(); this._chart = null; }
+      this._disposeChart();
       if (this._ro) this._ro.observe(this._plot);
       if (this._io) { this._io.disconnect(); this._io.observe(this._plot); }
     }
@@ -902,13 +1056,20 @@ if (typeof customElements === "undefined") {
       return (st && st.attributes.unit_of_measurement) || "";
     }
 
+    // Decimal places: 1 unless set, 2 for money.
+    _places(s) {
+      return s._precision !== undefined ? s._precision : isCurrency(this._unit(s)) ? 2 : 1;
+    }
+
     _num(s, v) {
       if (v === null || v === undefined) return "–";
-      return formatNumber(v, s._precision);
+      return formatNumber(v, this._places(s), isCurrency(this._unit(s)));
     }
 
     _fmt(s, v) {
-      return `${this._num(s, v)} ${v === null || v === undefined ? "" : this._unit(s)}`.trim();
+      if (v === null || v === undefined) return "–";
+      const unit = this._unit(s);
+      return isCurrency(unit) ? formatMoney(v, unit, this._places(s)) : `${this._num(s, v)} ${unit}`.trim();
     }
 
     // What apexcharts-card shows for a series: the last plotted value (after
@@ -933,8 +1094,9 @@ if (typeof customElements === "undefined") {
         const el = document.createElement("div");
         el.className = "pk-state";
         const b = document.createElement("b");
-        b.textContent = this._num(s, v);
-        if (v !== null) {
+        const money = isCurrency(this._unit(s));
+        b.textContent = money ? this._fmt(s, v) : this._num(s, v);
+        if (v !== null && !money) {
           const u = document.createElement("small");
           u.textContent = this._unit(s);
           b.append(u);
@@ -957,7 +1119,7 @@ if (typeof customElements === "undefined") {
         const g = s.group_by || {};
         if (!g.duration || !g.func || g.func === "raw") return pts;
         return groupBy(pts, this._window.start, this._window.end, Infinity,
-          parseDuration(g.duration), g.func, g.fill || "last", 0);
+          bucketStep(this._config, g.duration, this._window.at), g.func, g.fill || "last", 0);
       }
       if (!s.statistics && s.ignore_brief) pts = dropBrief(pts, parseDuration(s.ignore_brief));
       if (s.statistics) return pts;
@@ -965,7 +1127,7 @@ if (typeof customElements === "undefined") {
       const settle = s.start_settle !== undefined ? parseDuration(s.start_settle) : START_SETTLE_MS;
       if (!g.duration || !g.func || g.func === "raw") return settleStart(pts, this._window.start, settle);
       return groupBy(pts, this._window.start, this._window.end, now,
-        parseDuration(g.duration), g.func, g.fill || "last", settle);
+        bucketStep(this._config, g.duration, this._window.at), g.func, g.fill || "last", settle);
     }
 
     // A state change between refreshes: add it to the raw points and regroup,
@@ -1085,7 +1247,7 @@ if (typeof customElements === "undefined") {
         for (const [i, s] of this._series.entries()) if (s._dg) generated[i] = await this._generate(i, start, end);
         if (gen !== this._gen) return;   // the config changed while fetching
         const old = this._raw;
-        this._window = { start, end };
+        this._window = { start, end, at: now };
         this._fetchedTo = to;
         if (!tail) this._fullAt = now;
         this._seen = [];
@@ -1127,13 +1289,15 @@ if (typeof customElements === "undefined") {
       }
     }
 
-    // How many rows the legend wraps to (ECharts doesn't say; ~6.6 px a character).
+    // How many rows the legend wraps to (ECharts doesn't say): each label
+    // measured in ECharts' own font, after a 10 px icon and a 5 px gap, 14 px
+    // apart, in the width less 5 px a side. 2 px a label to spare.
     _legendRows(labels, width) {
-      let rows = 0, x = width;
+      let rows = 0, x = Infinity;
       for (const label of labels) {
-        const w = label.length * 6.6 + 34;
-        if (x + w > width - 16) { rows++; x = 0; }
-        x += w;
+        const w = textWidth(label) + 17;
+        if (x + w > width - 10) { rows++; x = 0; }
+        x += w + 14;
       }
       return rows;
     }
@@ -1226,11 +1390,27 @@ if (typeof customElements === "undefined") {
       const echarts = await loadEcharts();
       if (!this._chart) {
         this._chart = echarts.init(this._plot, null, { renderer: "canvas" });
-        // Fitted axes and 100 % shares follow the series shown: redraw when one
-        // is hidden or shown.
-        this._chart.on("legendselectchanged", () => { if (this._refit) this._draw(); });
+        // Fitted axes, 100 % shares and stack totals follow the series shown:
+        // redraw when one is hidden or shown.
+        this._chart.on("legendselectchanged", () => {
+          this._slice = null;   // the tap or click left the slice
+          if (this._refit) this._draw();
+        });
+        const zr = this._chart.getZr();
+        const point = (ev) => {
+          this._tip = [ev.offsetX, ev.offsetY];
+          if (!ev.target) this._slice = null;
+        };
+        zr.on("mousemove", point);
+        zr.on("click", point);   // a tap moves no pointer
+        const slice = (ev) => { if (ev.componentType === "series") this._slice = ev.dataIndex; };
+        this._chart.on("mouseover", slice);
+        this._chart.on("click", slice);
+        this._chart.on("mouseout", () => { this._slice = null; });
+        zr.on("globalout", () => { this._tip = null; });
       } else if (this._chart.getWidth() !== this._plot.clientWidth
         || this._chart.getHeight() !== this._plot.clientHeight) this._chart.resize();
+      this._stale = false;
       const css = getComputedStyle(this);
       const text = css.getPropertyValue("--primary-text-color").trim() || "#212121";
       const sub = css.getPropertyValue("--secondary-text-color").trim() || "#727272";
@@ -1247,7 +1427,7 @@ if (typeof customElements === "undefined") {
       if (this._kind !== "line") {
         const pie = this._pieOption(text, width);
         pie.legend.selected = selected;
-        this._chart.setOption(pie, { notMerge: true });
+        this._setOption(pie);
         this._renderHeader();
         return;
       }
@@ -1291,7 +1471,8 @@ if (typeof customElements === "undefined") {
       const shown = this._series.map((s, i) => i)
         .filter((i) => !(this._series[i].show && this._series[i].show.in_chart === false));
       const names = uniqueNames(shown.map((i) => this._name(this._series[i])));
-      const columns = shown.filter((i) => (this._series[i].type || defaultKind) === "column").length || 1;
+      const columnAxes = shown.filter((i) => (this._series[i].type || defaultKind) === "column")
+        .map((i) => axisIndex(this._series[i]));
       let data = shown.map((i) => this._data[i]);
       if (cfg.stacked) data = alignForStack(data);
       const on = names.map((n) => selected[n] !== false);
@@ -1333,6 +1514,7 @@ if (typeof customElements === "undefined") {
       };
 
       const visualMap = [];
+      const marks = [];
       const series = shown.map((i, k) => {
         const s = this._series[i];
         const kind = s.type || defaultKind;
@@ -1359,11 +1541,23 @@ if (typeof customElements === "undefined") {
             const v = Array.isArray(p.value) ? p.value[1] : p.value;
             return pctAxes.has(axisOf[k]) ? pctText(v) : this._num(s, v);
           };
-          base.markPoint = {
-            symbol: "circle", symbolSize: 6, silent: true,
-            label: { show: true, position: "top", color: text, fontSize: 11, formatter: fmt },
+          const label = { show: true, position: "top", color: text, fontSize: 11 };
+          // A column's marks follow it to its place in the group. A line's
+          // are points of their own, under its name (the legend hides both):
+          // ECharts drops overlapping labels of series, not of markPoints.
+          if (kind === "column") base.markPoint = {
+            symbol: "circle", symbolSize: 6, silent: true, label: Object.assign({ formatter: fmt }, label),
             data: [ext !== "min" && { type: "max" }, ext !== "max" && { type: "min" }].filter(Boolean),
           };
+          else marks.push({
+            type: "scatter", name: names[k], yAxisIndex: axisOf[k], symbol: "circle", symbolSize: 6, z: 20,
+            silent: true, tooltip: { show: false }, itemStyle: { color, opacity: 1 }, emphasis: { disabled: true },
+            label, labelLayout: { hideOverlap: true },
+            data: extremaPoints(data[k], ext).map(([t, v, n]) => ({
+              value: [t, cfg.stacked ? stackedTop(data, axisOf, on, k, n) : v],
+              label: { formatter: () => fmt({ value: v }) },
+            })),
+          });
         }
         if (kind === "column") {
           if (mode) {
@@ -1380,7 +1574,7 @@ if (typeof customElements === "undefined") {
           }
           return Object.assign(base, {
             type: "bar",
-            barWidth: bar.columnWidth ? `${parseFloat(bar.columnWidth) / columns}%` : undefined,
+            barWidth: bar.columnWidth ? barWidth(bar.columnWidth, columnAxes, !!cfg.stacked) : undefined,
             barMaxWidth: bar.columnWidth ? undefined : 28,
             barGap: "10%",
             itemStyle: Object.assign({}, base.itemStyle, {
@@ -1433,7 +1627,7 @@ if (typeof customElements === "undefined") {
           min: typeof y.min === "number" ? y.min : undefined, max: typeof y.max === "number" ? y.max : undefined };
       }));
       // Fitted axes and shares follow what the legend shows: redraw on a toggle.
-      this._refit = !!fit || percent;
+      this._refit = !!fit || !!cfg.stacked;
       (fit || []).forEach((z, k) => {
         if (!z) return;
         const y = ylim[k], unit = pctLimits.has(k) ? "%" : "";
@@ -1486,9 +1680,11 @@ if (typeof customElements === "undefined") {
       // A long legend (auto-entities can match a dozen sensors) gets room
       // below the plot rather than squeezing it: the card grows past its set
       // height when the plot would be left less than MIN_PLOT_PX.
+      // Labels above the points need room over the highest.
+      const top = modes.some(Boolean) || shown.some((i) => (this._series[i].show || {}).extremas) ? 26 : 16;
       const xRoom = ((apex.xaxis && apex.xaxis.labels) || {}).show !== false ? 30 : 10;
       // Given rows in a sections view, the grid sets the height.
-      const want = Math.max(this._height(), 16 + MIN_PLOT_PX + xRoom + rows * LEGEND_ROW);
+      const want = Math.max(this._height(), top + MIN_PLOT_PX + xRoom + rows * LEGEND_ROW);
       if (!this._fixedHeight() && this._plot.clientHeight !== want) {
         this._plot.style.height = `${want}px`;
         this._chart.resize();
@@ -1498,29 +1694,51 @@ if (typeof customElements === "undefined") {
       const xl = (apex.xaxis && apex.xaxis.labels) || {};
       const xfmt = xl.format || (span > 2 * 86400e3 && xl.datetimeFormatter && xl.datetimeFormatter.day)
         || defaultTimeFormat(span);
+      // Monthly statistics placed at the end of their month are at 00:00 on
+      // the next one's 1st: name the month just before. Beside series placed
+      // otherwise, no one name fits.
+      const atEnd = shown.filter((i) => (this._series[i].statistics || {}).align === "end").length;
+      const monthly = shown.length > 0 && (atEnd === 0 || atEnd === shown.length)
+        && shown.every((i) => isMonthly(this._series[i], this._data[i]));
+      const back = monthly && atEnd ? 1 : 0;
       const tfmt = (apex.tooltip && apex.tooltip.x && apex.tooltip.x.format)
-        || (span <= 2 * 86400e3 ? "ddd HH:mm" : "ddd dd MMM");
+        || (monthly ? "MMM yyyy" : span <= 2 * 86400e3 ? "ddd HH:mm" : "ddd dd MMM");
       const xLabels = xl.show !== false;
 
-      this._chart.setOption({
+      // A stack's total (net, when it has parts below zero), for each axis
+      // that stacks two or more series of one unit. From the whole data: a
+      // long line is drawn from a sample, and ECharts lists only the series
+      // with a point at the time hovered.
+      const totals = (items) => !cfg.stacked ? [] : [...new Set(axisOf)].flatMap((a) => {
+        const item = items.find((it) => axisOf[it.seriesIndex] === a);
+        const n = item && at.get(item.value[0]);
+        const ks = shown.map((i, k) => k).filter((k) => on[k] && axisOf[k] === a);
+        const of = (k) => this._series[shown[k]];
+        if (n === undefined || ks.length < 2 || ks.some((k) => this._unit(of(k)) !== this._unit(of(ks[0])))) return [];
+        const most = ks.reduce((x, y) => (this._places(of(y)) > this._places(of(x)) ? y : x));
+        const word = ks.some((k) => real[k][n][1] < 0) ? "Net" : "Total";
+        return [`${word}: <b>${escapeHtml(this._fmt(of(most), stackTotal(a, item.value[0])))}</b>`];
+      });
+
+      this._setOption({
         animation: false,
         textStyle: { color: text },
         grid: { left: 64 + AXIS_W * Math.max(sideCount.left - 1, 0),
           right: sideCount.right ? 64 + AXIS_W * (sideCount.right - 1) : 16,
-          top: 16, bottom: (xLabels ? 30 : 10) + rows * LEGEND_ROW },
-        legend: { show: legend, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
+          top, bottom: (xLabels ? 30 : 10) + rows * LEGEND_ROW },
+        legend: { show: legend, data: names, bottom: 0, textStyle: { color: text, fontSize: 12 }, icon: "circle",
           itemWidth: 10, itemHeight: 10, itemGap: 14, formatter: legendText, selected },
         tooltip: {
           trigger: "axis",
           formatter: (items) => {
             if (!items.length) return "";
-            return [formatTime(items[0].axisValue, tfmt), ...items.map((it) => {
+            return [formatTime(items[0].axisValue - back, tfmt), ...items.map((it) => {
               const k = it.seriesIndex, s = this._series[shown[k]];
               const [t, v] = Array.isArray(it.value) ? it.value : [null, it.value];
               // a 100 % stack: the value, then its share
               const share = pctAxes.has(axisOf[k]) ? ` (${pctText(v)})` : "";
               return `${it.marker}${escapeHtml(it.seriesName)}: <b>${escapeHtml(this._fmt(s, realValue(k, t, v)))}</b>${share}`;
-            })].join("<br>");
+            }), ...totals(items)].join("<br>");
           },
         },
         visualMap,
@@ -1530,8 +1748,8 @@ if (typeof customElements === "undefined") {
           splitLine: { show: false },
         },
         yAxis: axes,
-        series,
-      }, { notMerge: true });
+        series: series.concat(marks),
+      });
       this._describe(`chart from ${formatTime(this._window.start, tfmt)} to ${
         formatTime(Math.min(this._window.end, Date.now()), tfmt)}`,
         series.filter((x, k) => on[k]).map((x) => {

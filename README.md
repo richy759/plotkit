@@ -80,7 +80,7 @@ otherwise.
 | Option | Notes |
 |---|---|
 | `header.show`, `header.title`, `header.show_states`, `header.colorize_states` | The header shows each series' last plotted value. |
-| `graph_span` | Durations like `24h`, `30d`, `1month`, `1y`. Units: `ms`, `s`, `min`/`m`, `h`, `d`, `w`, `month`/`mo`, `y`. |
+| `graph_span` | Durations like `24h`, `30d`, `1month`, `1y`. Units: `ms`, `s`, `min`/`m`, `h`, `d`, `w`, `month`/`mo`, `y`. With `span.start` or `span.end`, days, weeks, months and years follow the calendar (`24h` counts as a day): `1month` from the start of a month is that month. |
 | `span.start`, `span.end`, `span.offset` | `minute`, `hour`, `day`, `week` (Monday), `month`, `year`. |
 | `update_interval` | How often new history is fetched. Default `5min`; state changes are added live in between. Each fetch asks only for what is new since the last one (the whole window again every 6 hours). |
 | `chart_type` | `line` (the default: lines, areas and columns), `pie` or `donut`; see [Pie and donut](#pie-and-donut). Other types draw as lines and are listed as not drawn. |
@@ -98,7 +98,7 @@ otherwise.
 | `entity`, `name`, `unit`, `float_precision`, `color`, `opacity`, `stroke_width` | `name` falls back to the entity's friendly name. |
 | `type` | `line`, `area` or `column`. |
 | `curve` | `smooth`, `straight`, `stepline` (`monotoneCubic` draws as `smooth`). |
-| `group_by.duration`, `group_by.func`, `group_by.fill` | `func`: `avg`, `min`, `max`, `first`, `last`, `sum`, `delta`, `median`, or `raw` (the default: not grouped). `fill`: `last`, `zero`, `null`. |
+| `group_by.duration`, `group_by.func`, `group_by.fill` | `func`: `avg`, `min`, `max`, `first`, `last`, `sum`, `delta`, `median`, or `raw` (the default: not grouped). With `span.start` or `span.end`, durations in days, weeks and months follow the calendar. `fill`: `last`, `zero`, `null`. |
 | `statistics.type`, `statistics.period`, `statistics.align` | Long-term statistics. `align` defaults to `middle`. |
 | `data_generator` | JavaScript body that returns the series' points, in place of its history: see [data_generator](#data_generator). |
 | `transform` | JavaScript body with `x` (the state as Home Assistant has it, so `'on'` is a string), `hass` and `entity`. Return a number, or `null` for a gap. |
@@ -128,7 +128,9 @@ Only these parts of `apex_config` are read:
 - `stroke.dashArray`: a number draws dashes and gaps of that length (`0` is
   solid), a string such as `"8 3 2 3"` is the pattern; a list gives one of
   these to each series in turn. Lines and areas only.
-- `plotOptions.bar.columnWidth`, `plotOptions.bar.borderRadius`
+- `plotOptions.bar.columnWidth`: how much of a time step the columns fill, at
+  most `100%`. Columns side by side share it; stacked ones don't.
+- `plotOptions.bar.borderRadius`
 - `xaxis.labels.format`, `xaxis.labels.show`, `xaxis.labels.datetimeFormatter.day`
 - `tooltip.x.format`
 - `annotations.yaxis[]`: `y`, `borderColor`, `strokeDashArray`, `label.text`, `label.style`.
@@ -287,6 +289,14 @@ than 15 seconds and would be dropped.
   total in its middle.
 - **Column labels sit past the column's end**, not inside its top, and
   overlapping labels are dropped.
+- **Months and clock changes**: a pinned window and day, week or month
+  buckets follow the calendar, so daily bars start at midnight all year.
+- **Money reads as money**: a unit that is a currency symbol goes before the
+  number, with its decimals kept (`£4.60`), to 2 places unless the series or
+  its axis sets another number.
+- **The tooltip of a stacked chart ends with the total** (`Net` when some of
+  it is below zero), and a chart of monthly figures names the month.
+- **`show.extremas` labels that would overlap are dropped** on lines and areas.
 - **Each chart has a text description for screen readers**: its title, time
   span and each series' value.
 - **A series shows its axis's `decimals`** when it sets no
